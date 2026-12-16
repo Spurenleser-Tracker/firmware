@@ -20,28 +20,47 @@ static void test_motion(void)
     assert(sample(&m,122,45,20)==MOTION_STATIONARY && m.moving_segments==1);
     assert(sample(&m,124,-50,20)==MOTION_STATIONARY && m.moving_segments==1);
     assert(sample(&m,126,0,20)==MOTION_STATIONARY && !m.moving_segments);
-    assert(sample(&m,128,42,10)==MOTION_STATIONARY);
-    motion_observe(&m,129000000,false,0,0,0);
-    assert(sample(&m,130,53,10)==MOTION_STATIONARY);
-    assert(sample(&m,132,72,0)==MOTION_MOVING && !m.moving_segments);
-    for(unsigned t=162;t<312;t+=30) {
+    assert(sample(&m,128,133,70)==MOTION_STATIONARY);
+    assert(sample(&m,137,165,57)==MOTION_STATIONARY);
+    assert(sample(&m,148,80,13)==MOTION_STATIONARY);
+    assert(sample(&m,158,0,9)==MOTION_STATIONARY);
+    for(unsigned t=160;t<=220;t+=2)
+        assert(sample(&m,t,43+(t-160)/2,70)==MOTION_STATIONARY);
+    assert(sample(&m,222,0,0)==MOTION_STATIONARY);
+    for(unsigned t=224;t<230;t+=2)
+        assert(sample(&m,t,110+(t-224)*10,0)==MOTION_STATIONARY);
+    assert(sample(&m,230,170,0)==MOTION_STATIONARY);
+    assert(sample(&m,232,185,0)==MOTION_MOVING && !m.moving_segments);
+    for(unsigned t=262;t<412;t+=30) {
         motion_observe(&m,(uint64_t)(t-1)*1000000,false,0,0,0);
-        assert(sample(&m,t,75,18)==MOTION_MOVING);
+        assert(sample(&m,t,175,18)==MOTION_MOVING);
     }
-    assert(sample(&m,312,77,18)==MOTION_STATIONARY);
+    assert(sample(&m,412,177,18)==MOTION_STATIONARY);
 
     motion_reset(&m);
     for(unsigned t=0;t<=60;t++)sample(&m,t,0,12);
-    for(unsigned t=61;t<=93;t++)sample(&m,t,t-60,4);
-    assert(sample(&m,94,34,4)==MOTION_MOVING);
+    for(unsigned t=62;t<150;t+=2)assert(sample(&m,t,t-60,4)==MOTION_STATIONARY);
+    assert(sample(&m,150,90,4)==MOTION_MOVING);
 
     motion_reset(&m);
     for(unsigned t=0;t<=60;t+=30)sample(&m,t,0,0);
-    assert(sample(&m,90,90,20)==MOTION_STATIONARY);
+    assert(sample(&m,90,120,20)==MOTION_STATIONARY);
     assert(sample(&m,181,300,20)==MOTION_STATIONARY && m.moving_segments==1);
     assert(sample(&m,183,300,20)==MOTION_STATIONARY);
     assert(sample(&m,185,300,20)==MOTION_STATIONARY);
-    assert(sample(&m,187,300,20)==MOTION_STATIONARY && !m.moving_segments);
+    assert(sample(&m,187,300,20)==MOTION_MOVING);
+
+    motion_reset(&m);
+    for(unsigned t=0;t<=60;t+=30)sample(&m,t,0,0);
+    for(unsigned t=62;t<242;t+=2)assert(sample(&m,t,60,0)==MOTION_STATIONARY);
+    assert(sample(&m,242,60,0)==MOTION_MOVING);
+
+    motion_reset(&m);
+    for(unsigned t=0;t<=60;t+=2)sample(&m,t,0,0);
+    for(unsigned t=62;t<=82;t+=2)assert(sample(&m,t,105+(t-62)*3,70)==MOTION_STATIONARY);
+    assert(sample(&m,84,8,70)==MOTION_STATIONARY && !m.moving_segments);
+    for(unsigned t=86;t<110;t+=2)assert(sample(&m,t,120,0)==MOTION_STATIONARY);
+    assert(sample(&m,110,120,0)==MOTION_MOVING);
 }
 
 int main(void)

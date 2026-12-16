@@ -71,16 +71,27 @@ setup window when Bluetooth is enabled. During deep sleep the tracker cannot
 receive commands or detect motion or a power connection. A timer or manual
 reset wakes it.
 
-On T-Call A7670E the receiver can report road speed on a desk. The tracker
-refines a stop center from the first five nearby fixes, then keeps it fixed.
-It reports zero speed and no course until departure. Outside 30 m it buffers
-the first fixes and probes every 2 s (1 s in Live Tracking). Two or more
-consistent fixes on the same side with at least 3 m outward progress confirm
-departure and release the buffered positions. A return inside the radius
-discards the excursion. Four nearby fixes outside without outward progress
-establish a new stop. The initial stationary window is 60 s, and stopping
-after a trip requires 180 s within 30 m. Short trips inside that radius
-can be suppressed.
+On T-Call A7670E (0.13.8) the receiver can report road speed on a desk.
+On external power the tracker samples every 2 s even when parked, or every
+second in Live Tracking. Modem operations can still interrupt sampling.
+The configured stationary recording and upload intervals remain in effect.
+The first five nearby fixes refine the center. Once parked, each fix within
+30 m moves the center by 1/64 of the offset. The tracker reports zero speed
+and no course until departure.
+
+Outside 40 m the tracker buffers the first eight fixes and then one every
+10 s. A return inside the radius cancels the tentative departure. Consistent
+fixes confirm departure in any of these cases.
+
+- Three or more consecutive fixes beyond 100 m spanning at least 24 s,
+  or 6 s if the latest fix has reached 180 m.
+- Four or more fixes spanning at least 45 s with at least 30 m of outward
+  progress and a final distance of at least 85 m.
+- Three or more fixes remaining outside for at least 180 s.
+
+Confirmation releases buffered fixes with their original GNSS times.
+Short excursions can be suppressed. The initial stationary window is
+60 s. After movement the tracker requires 180 s within 40 m to stop.
 
 On T-SIM7000G two successive segments need
 at least 1.5 km/h reported speed and 8 m displacement to confirm movement.

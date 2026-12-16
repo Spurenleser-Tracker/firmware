@@ -26,7 +26,7 @@ void motion_reset(motion_tracker_t *tracker)
 }
 
 #ifdef TRACKER_TCALL
-#define TCALL_RADIUS_M 30.0
+#define TCALL_RADIUS_M 40.0
 
 static void start_cluster(motion_tracker_t *tracker,uint64_t now,double lat,double lon)
 {
@@ -44,7 +44,6 @@ motion_state_t motion_observe(motion_tracker_t *tracker,uint64_t now,bool valid,
     // A7670E can report road speeds while stationary even at HDOP below 1.
     if(!valid || !isfinite(lat) || !isfinite(lon) || fabs(lat)>90 || fabs(lon)>180 ||
        !isfinite(speed_kmh) || speed_kmh<0) {
-        tracker->moving_segments=0;
         // A missing 1 Hz sample is common. Only a prolonged gap breaks the stop window.
         return tracker->state;
     }
@@ -58,11 +57,14 @@ motion_state_t motion_observe(motion_tracker_t *tracker,uint64_t now,bool valid,
         start_cluster(tracker,now,lat,lon);
     } else if(radius<=TCALL_RADIUS_M) {
         tracker->moving_segments=0;
-        // Refine the startup estimate, then freeze it so a slow walk cannot drag the anchor.
+        // After startup only absorb nearby drift, much more slowly than a walking pace.
         if(tracker->quiet_fixes<5 && tracker->state!=MOTION_MOVING) {
             double weight=1.0/(tracker->quiet_fixes+1);
             tracker->anchor_latitude+=(lat-tracker->anchor_latitude)*weight;
             tracker->anchor_longitude+=(lon-tracker->anchor_longitude)*weight;
+        } else if(tracker->state==MOTION_STATIONARY && radius<30.0) {
+            tracker->anchor_latitude+=(lat-tracker->anchor_latitude)/64.0;
+            tracker->anchor_longitude+=(lon-tracker->anchor_longitude)/64.0;
         }
         tracker->quiet_fixes++;
         uint64_t required=tracker->state==MOTION_MOVING?STOP_QUIET_US:INITIAL_QUIET_US;
@@ -73,21 +75,29 @@ motion_state_t motion_observe(motion_tracker_t *tracker,uint64_t now,bool valid,
                                    tracker->last_latitude,tracker->last_longitude);
         double step=distance_m(tracker->last_latitude,tracker->last_longitude,lat,lon);
         double limit=MAX_PLAUSIBLE_SPEED_KMH*(now-tracker->last_time_us)/3600000.0+TCALL_RADIUS_M;
-        // Two outward fixes must point to the same side of the stop. A nearby cluster
-        // beyond the boundary can also be a short move followed by a stop.
+        // Reject alternating jumps across the anchor before counting evidence of travel.
         bool consistent=tracker->moving_segments && step<=limit && step*step<radius*radius+previous*previous;
-        if(consistent && radius>=tracker->departure_radius+3.0) {
+        if(!consistent) {
+            tracker->departure_us=now;
+            tracker->departure_radius=radius;
+            tracker->moving_segments=0;
+            tracker->far_fixes=0;
+        }
+        tracker->moving_segments++;
+        if(radius>100.0) {
+            if(!tracker->far_fixes)tracker->far_since_us=now;
+            tracker->far_fixes++;
+        } else tracker->far_fixes=0;
+
+        uint64_t elapsed=now-tracker->departure_us;
+        // A single indoor excursion can stay beyond 100 m for several 2 s samples.
+        uint64_t far_elapsed=now-tracker->far_since_us;
+        bool far=tracker->far_fixes>=3 && (far_elapsed>=24000000 || (radius>=180.0 && far_elapsed>=6000000));
+        bool outward=tracker->moving_segments>=4 && elapsed>=45000000 && radius>=85.0 &&
+                      radius>=tracker->departure_radius+30.0;
+        if(far || outward || (tracker->moving_segments>=3 && elapsed>=STOP_QUIET_US)) {
             tracker->state=MOTION_MOVING;
             start_cluster(tracker,now,lat,lon);
-        } else if(consistent && step<=TCALL_RADIUS_M && tracker->moving_segments>=3) {
-            tracker->state=MOTION_STATIONARY;
-            start_cluster(tracker,now,lat,lon);
-        } else {
-            if(consistent && step<=TCALL_RADIUS_M)tracker->moving_segments++;
-            else {
-                tracker->departure_radius=radius;
-                tracker->moving_segments=1;
-            }
         }
     }
     tracker->have_point=true;
