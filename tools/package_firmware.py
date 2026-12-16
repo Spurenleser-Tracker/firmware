@@ -37,8 +37,8 @@ def package(build, output, commit):
         raise ValueError("A full Git commit SHA is required")
     defines = dict(re.findall(r'^#define TRACKER_(\w+) "([^"]+)"',
                              (ROOT / "main/firmware_identity.h").read_text(), re.M))
-    release = int(re.search(r"#define TRACKER_FIRMWARE_RELEASE (\d+)",
-                            (ROOT / "main/firmware_identity.h").read_text())[1])
+    release = int(re.findall(r"#define TRACKER_FIRMWARE_RELEASE (\d+)",
+                            (ROOT / "main/firmware_identity.h").read_text())[-1])
     identity = {field.lower(): defines[field] for field in
                 ("BOARD_ID", "CHIP", "LAYOUT_ID", "PROJECT_NAME")}
     version = defines["FIRMWARE_VERSION"]

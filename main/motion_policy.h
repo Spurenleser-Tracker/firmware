@@ -22,6 +22,9 @@ typedef struct {
     unsigned moving_segments;
 #ifdef TRACKER_TCALL
     double departure_radius;
+    uint64_t departure_us;
+    unsigned far_fixes;
+    uint64_t far_since_us;
 #endif
 } motion_tracker_t;
 

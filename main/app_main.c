@@ -248,7 +248,7 @@ static void settle_fix(tracker_fix_t *fix)
     if(fix_median(latitudes,longitudes,count,&fix->latitude,&fix->longitude))
         ESP_LOGI("gnss","Settled fix from %u samples in %llu ms",count,(unsigned long long)((esp_timer_get_time()-started)/1000));
 }
-static void record_position(const tracker_fix_t *fix,bool wake_fix)
+static void record_position(const tracker_fix_t *fix,bool wake_fix,bool buffered)
 {
 #ifdef TRACKER_TCALL
     tracker_fix_t filtered=*fix;
@@ -261,7 +261,7 @@ static void record_position(const tracker_fix_t *fix,bool wake_fix)
     fix=&filtered;
 #endif
     struct tm utc={0};
-    if(sscanf(fix->utc,"%4d%2d%2d%2d%2d%2d",&utc.tm_year,&utc.tm_mon,&utc.tm_mday,&utc.tm_hour,&utc.tm_min,&utc.tm_sec)==6 && utc.tm_year>=2025) {
+    if(!buffered && sscanf(fix->utc,"%4d%2d%2d%2d%2d%2d",&utc.tm_year,&utc.tm_mon,&utc.tm_mday,&utc.tm_hour,&utc.tm_min,&utc.tm_sec)==6 && utc.tm_year>=2025) {
         utc.tm_year-=1900;utc.tm_mon--;struct timeval wall={.tv_sec=mktime(&utc)};settimeofday(&wall,NULL);
     }
     double latitude=fix->latitude,longitude=fix->longitude;
@@ -272,6 +272,7 @@ static void record_position(const tracker_fix_t *fix,bool wake_fix)
         latitude,longitude,fix->speed_kmh,battery_mv,battery_level,cycle_seconds,power_source_name(),tracking_name(),send_seconds,fix->hdop,fix->course,(unsigned)retained_stay.count,live?",\"live\":true":"");
     if(!journal_append("gnss","position",fix->utc,data))ESP_LOGE("tracker","Position journal write failed");
     else if(live)live_points++;
+    if(buffered)return;
     tracker_fix_t reported=*fix;reported.latitude=latitude;reported.longitude=longitude;
     runtime_fix(&reported);
 #if defined(TRACKER_TCALL) && defined(CONFIG_TRACKER_USB_POSITION_LOG)
@@ -345,12 +346,18 @@ static bool follow_motion(const tracker_fix_t *first,uint64_t *cycle_started)
     bool was_live=power_live_tracking(power_source);
     if(was_live)live_started=now;
     motion_observe(&motion,now,true,first->latitude,first->longitude,first->speed_kmh);
-    tracker_fix_t pending[4];unsigned pending_count=0;
+#ifdef TRACKER_TCALL
+    // Keep the first samples and then one every 10 s during a prolonged departure probe.
+    static tracker_fix_t pending[26];
+    uint64_t pending_time=0;
+#else
+    tracker_fix_t pending[4];
+#endif
+    unsigned pending_count=0;
     bool found=true,was_moving=false,continuous=power_source==POWER_SOURCE_EXTERNAL;
     // Outside Live Tracking, a moving tracker samples every 2 s and records every EXT_MOVING_RECORD
     // seconds plus a point at each turn, so the track follows the road instead of cutting corners.
-    // Otherwise it samples at most every 30 s, the cadence motion detection needs, and records
-    // every EXT_RECORD seconds.
+    // T-Call also probes every 2 s when parked without increasing the journal rate.
     uint64_t last_record=now;double recorded_course=first->course;
     uint64_t unknown_since=0;
     for(;;) {
@@ -376,8 +383,12 @@ static bool follow_motion(const tracker_fix_t *first,uint64_t *cycle_started)
 #endif
         const power_timing_t *timing=power_timing();
         uint64_t every=(uint64_t)(dense?timing->ext_moving_record:timing->ext_record)*1000000;
-        uint64_t period=live?1000000:dense?2000000:every<30000000?every:30000000;
-        if((live || dense) && next_sample>last_sample+period)next_sample=last_sample+period;
+        bool fast_probe=dense;
+#ifdef TRACKER_TCALL
+        fast_probe=fast_probe || power_source==POWER_SOURCE_EXTERNAL;
+#endif
+        uint64_t period=live?1000000:fast_probe?2000000:every<30000000?every:30000000;
+        if((live || fast_probe) && next_sample>last_sample+period)next_sample=last_sample+period;
         if(now>=next_sample) {
             tracker_fix_t fix={0};found=read_fresh_fix(&fix);
             last_sample=esp_timer_get_time();
@@ -391,10 +402,14 @@ static bool follow_motion(const tracker_fix_t *first,uint64_t *cycle_started)
             bool publish=found;
             if(found)last_good=last_sample;
 #ifdef TRACKER_TCALL
-            if(!tracking_moving) {
+            if(found && !tracking_moving) {
                 if(motion.moving_segments) {
                     if(motion.moving_segments==1)pending_count=0;
-                    if(found && pending_count<sizeof(pending)/sizeof(pending[0]))pending[pending_count++]=fix;
+                    if(pending_count<sizeof(pending)/sizeof(pending[0]) &&
+                       (pending_count<8 || last_sample-pending_time>=10000000)) {
+                        pending[pending_count++]=fix;
+                        pending_time=last_sample;
+                    }
                     publish=false;
                 } else {
                     pending_count=0;
@@ -406,19 +421,19 @@ static bool follow_motion(const tracker_fix_t *first,uint64_t *cycle_started)
             if(publish) {
                 if(tracking_moving || power_source==POWER_SOURCE_EXTERNAL) {
                     bool pending_flushed=pending_count>0;
-                    for(unsigned i=0;i<pending_count;i++)record_position(&pending[i],false);
+                    for(unsigned i=0;i<pending_count;i++)record_position(&pending[i],false,true);
                     pending_count=0;
                     uint64_t since=last_sample-last_record;
                     // One second of slack keeps a 30 s record interval from drifting to 60 s.
                     bool due=live || since+1000000>=every || pending_flushed
                         || (dense && since>=3000000 && turn_detected(recorded_course,fix.course,fix.speed_kmh));
                     if(due) {
-                        record_position(&fix,false);
+                        record_position(&fix,false,false);
                         last_record=last_sample;recorded_course=fix.course;
                     }
                     was_moving=was_moving || tracking_moving;
                 } else if(tracking_state==MOTION_STATIONARY) {
-                    if(was_moving)record_position(&fix,false);
+                    if(was_moving)record_position(&fix,false,false);
                 } else if(pending_count<sizeof(pending)/sizeof(pending[0]))pending[pending_count++]=fix;
             }
             if(previous!=tracking_state)ESP_LOGI("motion","State=%s; record=%u send=%u seconds",tracking_name(),cycle_seconds,send_seconds);
@@ -499,7 +514,7 @@ static void modem_task(void *arg)
         sample_battery();
         if(found) {
             settle_fix(&fix);
-            record_position(&fix,true);
+            record_position(&fix,true,false);
             if(power_motion_enabled(power_source,battery_level))found=follow_motion(&fix,&started);
         }
         record_battery(found);
