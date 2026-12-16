@@ -2,31 +2,38 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#define TRACKER_VERSION 3
+#include "power_policy.h"
+#define TRACKER_VERSION 4
 #define TRACKER_PHONES 5
 #define TRACKER_GUESTS 8
 #define TRACKER_PHONE_SIZE 17
 #define TRACKER_COMMAND_SIZE 256
 
-typedef struct {
-    uint32_t version;
-    uint32_t revision;
-    uint32_t record_seconds;
-    uint32_t send_seconds;
-    uint8_t bluetooth;
-    uint8_t roaming;
-    uint8_t reserved[2];
-    char phones[TRACKER_PHONES][TRACKER_PHONE_SIZE];
-    uint8_t salt[16];
-    uint8_t pin_hash[32];
-    char apn[64];
-    char server[128];
-    char apn_user[32];
-    char apn_pass[32];
+#define TRACKER_CONFIG_V3_FIELDS \
+    uint32_t version; \
+    uint32_t revision; \
+    uint32_t record_seconds; \
+    uint32_t send_seconds; \
+    uint8_t bluetooth; \
+    uint8_t roaming; \
+    uint8_t reserved[2]; \
+    char phones[TRACKER_PHONES][TRACKER_PHONE_SIZE]; \
+    uint8_t salt[16]; \
+    uint8_t pin_hash[32]; \
+    char apn[64]; \
+    char server[128]; \
+    char apn_user[32]; \
+    char apn_pass[32]; \
     uint8_t ble_key[32];
+
+// Layout of version 3, kept to migrate stored settings without losing them.
+typedef struct { TRACKER_CONFIG_V3_FIELDS } tracker_config_v3_t;
+typedef struct {
+    TRACKER_CONFIG_V3_FIELDS
+    power_timing_t timing;
 } tracker_config_t;
 
-typedef enum { CHANNEL_SMS, CHANNEL_BLE, CHANNEL_SERVER } tracker_channel_t;
+typedef enum { CHANNEL_SMS, CHANNEL_BLE, CHANNEL_SERVER, CHANNEL_USB } tracker_channel_t;
 typedef struct {
     tracker_channel_t channel;
     const char *phone;
@@ -66,5 +73,6 @@ typedef struct {
 
 void tracker_defaults(tracker_config_t *config);
 bool tracker_config_valid(const tracker_config_t *config);
+void tracker_config_upgrade(const tracker_config_v3_t *old, tracker_config_t *config);
 void tracker_command(tracker_t *tracker, tracker_origin_t origin, uint64_t now_seconds,
                      const char *command, char *reply, size_t capacity);

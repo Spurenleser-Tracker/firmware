@@ -1,0 +1,6 @@
+config TRACKER_USB_POSITION_LOG
+    bool "Print fresh GNSS positions on the USB serial console"
+    default n
+    help
+        Log UTC, latitude, longitude and HDOP before motion filtering.
+        Anyone with access to the console or its logs can see the location.

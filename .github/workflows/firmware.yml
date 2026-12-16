@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   firmware:
     runs-on: ubuntu-latest
@@ -24,3 +27,42 @@ jobs:
       - name: Run host tests
         run: |
           bash tests/run.sh
+      - name: Test artifact packaging
+        run: python3 -m unittest discover -s tools -p 'test_package_firmware.py'
+      - name: Package firmware
+        id: package
+        run: python3 tools/package_firmware.py
+      - name: Upload firmware and checksums
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}-attempt-${{ github.run_attempt }}
+          path: build/artifact/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Summarize firmware
+        env:
+          ARTIFACT_NAME: ${{ steps.package.outputs.name }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          printf '### USB firmware\n\n[Download %s](%s)\n\nVerify with `sha256sum -c SHA256SUMS`.\n' \
+            "$ARTIFACT_NAME" "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare firmware for Pages
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: build/artifact/
+  publish:
+    needs: firmware
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish latest tested firmware
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

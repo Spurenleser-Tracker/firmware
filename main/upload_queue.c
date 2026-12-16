@@ -35,6 +35,63 @@ static bool append(upload_batch_t *batch,const char *record,size_t size)
     memcpy(batch->body+used,record,size);batch->body[used+size]=0;batch->count++;
     cJSON_Delete(event);return true;
 }
+// Outside Live Tracking a stop is sent as its first and last position of each batch: positions that continue the same
+// stay (stay_fixes > 1, see stay_observe) between them stay in the journal but are not uploaded.
+typedef enum {RECORD_OTHER,RECORD_POSITION,RECORD_STAY} record_kind_t;
+static record_kind_t classify(const char *record,size_t size)
+{
+    cJSON *event=cJSON_ParseWithLength(record,size);
+    if(!event)return RECORD_OTHER;
+    const cJSON *type=cJSON_GetObjectItemCaseSensitive(event,"type"),*data=cJSON_GetObjectItemCaseSensitive(event,"data");
+    record_kind_t kind=RECORD_OTHER;
+    if(cJSON_IsString(type) && !strcmp(type->valuestring,"position")) {
+        const cJSON *stay=cJSON_GetObjectItemCaseSensitive(data,"stay_fixes");
+        bool live=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data,"live"));
+        kind=!live && cJSON_IsNumber(stay) && stay->valuedouble>1?RECORD_STAY:RECORD_POSITION;
+    }
+    cJSON_Delete(event);return kind;
+}
+typedef struct {
+    upload_batch_t *batch;
+    char held[RING_PAYLOAD_SIZE+2];
+    size_t held_size;
+    bool holding,positioned;
+} batch_reader_t;
+static size_t trimmed(const char *record,size_t size)
+{
+    while(size && (record[size-1]=='\n' || record[size-1]=='\r'))size--;
+    return size;
+}
+static bool room(const upload_batch_t *batch,unsigned records,size_t bytes)
+{ return batch->count+records<=UPLOAD_BATCH && strlen(batch->body)+bytes+4*records+4<sizeof(batch->body); }
+// Returns false when the record was not consumed and the batch is complete.
+static bool consider(batch_reader_t *reader,const char *record,size_t size)
+{
+    upload_batch_t *batch=reader->batch;
+    size=trimmed(record,size);
+    if(size>RING_PAYLOAD_SIZE)return false;
+    record_kind_t kind=classify(record,size);
+    if(kind==RECORD_STAY && reader->positioned) {
+        // A held point followed by another point of the same stay is a middle point: drop it.
+        if(!room(batch,1,size))return false;
+        memcpy(reader->held,record,size);reader->held_size=size;reader->holding=true;
+        return true;
+    }
+    size_t reserved=reader->holding?reader->held_size:0;
+    if(!room(batch,1+reader->holding,size+reserved))return false;
+    if(kind!=RECORD_OTHER && reader->holding) {
+        if(!append(batch,reader->held,reader->held_size))return false;
+        reader->holding=false;
+    }
+    if(!append(batch,record,size))return false;
+    if(kind!=RECORD_OTHER)reader->positioned=true;
+    return true;
+}
+static bool finish(batch_reader_t *reader)
+{
+    if(reader->holding && !append(reader->batch,reader->held,reader->held_size))return false;
+    reader->holding=false;return true;
+}
 typedef struct {
     upload_queue_stats_t *stats;
     unsigned limit;
@@ -116,9 +173,9 @@ bool upload_queue_stats(const char *server,unsigned limit,upload_queue_stats_t *
 }
 static bool visit(void *ctx,uint64_t position,const char *data,size_t size)
 {
-    upload_batch_t *batch=ctx;
-    if(!append(batch,data,size))return false;
-    batch->position=position;return batch->count<UPLOAD_BATCH;
+    batch_reader_t *reader=ctx;
+    if(!consider(reader,data,size))return false;
+    reader->batch->position=position;return reader->batch->count<UPLOAD_BATCH;
 }
 bool upload_queue_read(const char *server,upload_batch_t *batch)
 {
@@ -130,11 +187,15 @@ bool upload_queue_read(const char *server,upload_batch_t *batch)
         nvs_close(handle);snprintf(scope,sizeof(scope),"%s",server);
     }
     memset(batch,0,sizeof(*batch));strcpy(batch->body,"{\"events\":[");
-    journal_flash_after(acknowledged,visit,batch);
+    batch_reader_t *reader=calloc(1,sizeof(*reader));
+    if(!reader)return false;
+    reader->batch=batch;
+    journal_flash_after(acknowledged,visit,reader);
+    if(!finish(reader)){free(reader);return false;}
     if(!batch->count) {
-        DIR *dir=opendir("/sd");if(!dir)return false;
+        DIR *dir=opendir("/sd");if(!dir){free(reader);return false;}
         uint8_t hash[32];size_t written=0;char hash_hex[17];
-        if(psa_crypto_init()!=PSA_SUCCESS || psa_hash_compute(PSA_ALG_SHA_256,(const uint8_t *)server,strlen(server),hash,sizeof(hash),&written)!=PSA_SUCCESS){closedir(dir);return false;}
+        if(psa_crypto_init()!=PSA_SUCCESS || psa_hash_compute(PSA_ALG_SHA_256,(const uint8_t *)server,strlen(server),hash,sizeof(hash),&written)!=PSA_SUCCESS){closedir(dir);free(reader);return false;}
         for(unsigned i=0;i<8;i++)snprintf(hash_hex+i*2,3,"%02x",hash[i]);
         struct dirent *entry;
         while((entry=readdir(dir))) {
@@ -146,15 +207,19 @@ bool upload_queue_read(const char *server,upload_batch_t *batch)
             FILE *file=fopen(path,"r");if(!file)continue;
             if(fseek(file,offset,SEEK_SET)){fclose(file);continue;}
             char record[RING_PAYLOAD_SIZE+2];
+            memset(reader,0,sizeof(*reader));reader->batch=batch;
             while(fgets(record,sizeof(record),file)) {
-                if(!strchr(record,'\n') || !append(batch,record,strlen(record)))break;
+                if(!strchr(record,'\n') || !consider(reader,record,strlen(record)))break;
                 batch->offset=ftell(file);
                 if(batch->count==UPLOAD_BATCH)break;
             }
-            fclose(file);if(batch->count){batch->sd=true;break;}
+            fclose(file);
+            if(!finish(reader)){closedir(dir);free(reader);return false;}
+            if(batch->count){batch->sd=true;break;}
         }
         closedir(dir);
     }
+    free(reader);
     if(!batch->count)return false;
     strcat(batch->body,"]}");return true;
 }

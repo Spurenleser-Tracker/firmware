@@ -1,6 +1,29 @@
 # Board setup and testing
 
-## Hardware
+## T-Call A7670E V1.0 (H700, 4 MiB)
+
+Use ESP-IDF 6.1 and a separate build directory from the repository root.
+
+    idf.py -B build/tcall -DTRACKER_TCALL=ON -DSDKCONFIG="$PWD/build/tcall/sdkconfig" -DSDKCONFIG_DEFAULTS=sdkconfig.tcall build
+
+Check the V1.0 silkscreen before connecting. V1.1 uses different GPIOs.
+TX26, RX25, DTR14, PWRKEY4, LED12. External power only. No deep sleep,
+microSD or battery ADC. The local profile prints coordinates over USB.
+The modem stays in automatic LTE/GSM mode for SMS and PPP. The A7670E
+uses CGNSSINFO, GNSS mode 3 and local hot start. No automatic A-GPS requests.
+
+The board ID is `lilygo_t_call_a7670_v1_0`, layout `tcall_ota_4m_v1`.
+The two OTA slots are 1280 KiB each. For first conversion, back up all
+4 MiB, verify the existing NVS and OTA offsets against partitions-tcall.csv,
+confirm the active slot and check that 0x290000 through 0x3effff is unused.
+The circular telemetry journal replaces that empty SPIFFS area. On the
+tested unit app0 is active. Only write the bootloader at 0x1000, partition
+table at 0x8000 and spurtrak_tcall_a7670_v10.bin at 0x10000 for that case.
+Preserve NVS, OTA selection and app1. A later OTA can replace app1.
+Use the same owner and cloud onboarding steps below with fresh credentials.
+The SIM7000G installer and binary are incompatible.
+
+## T-SIM7000G hardware
 
 Use a LILYGO T-SIM7000G PCB 20200415 with an ESP32-WROVER-E and 16 MiB flash.
 Connect the cellular and GNSS antennas and use a SIM with supported packet data service. Firmware 0.10.3 enables
@@ -17,6 +40,12 @@ SIM PIN. Check coverage, roaming and the carrier APN before field use.
 | microSD over SPI | MOSI GPIO15, MISO GPIO2, CLK GPIO14, CS GPIO13 |
 | Battery divider | GPIO35, ADC1 channel 7 |
 | USB console | UART0, 115200 baud |
+
+For private GPS testing, enable `CONFIG_TRACKER_USB_POSITION_LOG` in
+`idf.py menuconfig`. At 115200 baud the console prints each fresh fix
+before smoothing, with UTC, latitude, longitude and HDOP. The option
+defaults to off. Anyone with serial access can read the coordinates
+when it is enabled. Keep captures private.
 
 GPIO5 is unavailable as a modem reset control. An inserted microSD card has
 interfered with downloader boot on GPIO2. Remove it before USB flashing.
@@ -44,41 +73,107 @@ upload acknowledgements, retry scheduling and OTA manifest and signature
 validation. Tests use ASan/UBSan and host crypto adapters. The ESP-IDF build
 checks the target PSA implementation and reports whether the image fits.
 
-## USB installation and factory provisioning
+## USB installation and initial registration
 
-On a clean board, use `idf.py -p PORT flash` to install the bootloader,
-partition table, factory application and initial OTA selection data. For an
-existing board, back up flash privately and follow the
-[OTA bootstrap instructions](signed-ota.md#usb-bootstrap-and-rollback) for
-its installed version. An ordinary update preserves owner settings, factory
-credentials and the telemetry partition.
+For a clean LILYGO T-SIM7000G PCB 20200415, install firmware 0.12.0 or later
+with `idf.py -p PORT flash` or the USB installer. This installs the bootloader,
+partition table, application and initial OTA selection. An existing tracker
+must retain its NVS and telemetry partitions: back up its flash privately and
+follow the [USB update procedure](signed-ota.md#usb-bootstrap-and-rollback).
+Do not erase flash or write a generated NVS image during an update.
 
-The backend registers each tracker by the ESP32 Wi-Fi station MAC rendered as
-12 lowercase hex digits. Obtain the device's private JSON through the backend
-`tracker-admin` workflow. Keep the JSON outside this workspace with mode 0600.
-See the [backend provisioning instructions](https://github.com/matviienkop/spurenleser-backend).
+At first boot the firmware derives the 12-character device ID from the ESP32
+Wi-Fi station MAC and generates a 256-bit device token and a 128-bit claim
+code using the hardware RNG while the bootloader entropy source is enabled.
+It commits them together to NVS before making any network request. Reboots,
+connection failures and ordinary updates reuse the same credentials.
+
+1. Insert a SIM with PIN disabled, SMS balance and mobile data. Connect the
+   antennas and keep the tracker powered.
+2. From the owner's phone, send one SMS containing
+   `SET OWNER OWNER_PHONE PIN NEW_PIN`. Replace the placeholders with your
+   international phone number and a new 6–8 digit SMS command PIN. Wait for
+   the settings-saved reply. Skip this step if an owner already exists.
+3. Choose an operator in the website's Add tracker guide. Copy each numbered
+   SMS card in order and wait for its reply. A typical combined command is
+   `SET APN internet APN_USER - APN_PASS - SERVER https://tracker.pmat.pp.ua ROAMING ON`.
+   Use the actual APN and credentials for the SIM. `-` clears unused credentials.
+4. Send `GET NETWORK`, then `GET CONFIG`, then `UPLOAD NOW` as separate SMS.
+   `OK UPLOAD_QUEUED` means the next work cycle will attempt a connection.
+5. Allow a few minutes. Send `GET CLOUD`; once `registered=1`, send `GET CLAIM`.
+   Only the saved owner phone can retrieve the code over SMS. The reply is
+   `OK id=<12hex> claim=claim_<32hex>`. Copy the values into the site's ID and
+   claim-code fields, choose a name and add the tracker.
+6. Send `UPLOAD NOW` again after linking. Coordinates appear after a GNSS fix
+   and a confirmed upload. Before linking, the device retains queued telemetry.
+
+`ERR REGISTRATION_PENDING` means the board has not confirmed registration;
+check APN, mobile data, antennas and `GET CLOUD`. HTTP 409 means a conflicting
+identity or a retired device ID. Do not regenerate keys to bypass a conflict.
+`ERR ALREADY_CLAIMED` means the board has observed its successful account link.
+The server consumes the code atomically even if the board has not yet observed it.
+
+Android 0.15.0 or later can perform this setup over Bluetooth: save owner/network
+settings, request an upload, wait up to five minutes for registration, then
+complete the server challenge and board proof. Older prepared devices retain
+their existing Bluetooth onboarding flow.
+
+### Previously provisioned boards
+
+Existing `cloud.device_token` and `cloud.claim_key` values take precedence and
+are never replaced. These devices return `ERR LEGACY_PROVISIONING` for
+`GET CLAIM`; use their original unused server-issued code or Android Bluetooth.
+The administrative `tracker-admin` and `prepare_cloud_nvs.py` workflow remains
+available for legacy provisioning, but is no longer needed for a new board.
+Never apply its NVS image to a configured tracker. Keep credentials and full
+flash backups outside Git with private file permissions.
+
+## CI artifacts and browser installation
+
+The **Firmware** GitHub Actions workflow builds and tests every push, pull request
+and manual run. Successful runs retain a downloadable bundle for 30 days. Its
+name includes the board ID, firmware version, source commit and run attempt.
+Unzip it and run `sha256sum -c SHA256SUMS` to verify its contents.
+
+The bundle contains the application, bootloader, partition table, initial OTA
+selection data and two browser manifests. Packaging checks the embedded board,
+version, release and layout against the source, checks image sizes and flash
+headers, and rejects an unexpected partition table. It copies only these public
+images. Device tokens, NVS images, backups and private signing keys are excluded.
+These are USB installation files, not a signed OTA publication.
+
+The latest successful `main` build publishes the bundle at
+`https://matviienkop.github.io/spurenleser-firmware/`. Enable GitHub Actions as
+the deployment source in that repository's **Settings → Pages** once before
+the first publication. Other branches and pull requests cannot deploy it.
+The landing site's [USB installer](https://matviienkop.github.io/spurenleser/install/)
+reads this publication, so it follows tested `main` builds automatically.
+
+The installer requires a desktop browser with Web Serial, such as Chrome or
+Edge, an HTTPS connection and a USB data cable. Close serial monitors and remove
+the microSD card before connecting. Confirm the printed board revision yourself:
+an ESP32 chip ID does not distinguish different ESP32 boards.
+
+For an existing tracker, `manifest.json` writes only the factory application and
+OTA selection data. The installer first compares the device's partition table
+with the expected `tracker_ota_v1` table and checks the images' SHA-256 hashes.
+It does not erase the entire flash or write NVS and telemetry partitions.
+An incompatible layout requires the manual bootstrap procedure linked above.
+
+For a clean supported board, `manifest-install.json` also writes the bootloader
+and partition table. Configure the owner and network after flashing; firmware 0.12.0+ registers automatically.
+Never merge these images into one padded binary: padding would overwrite the
+settings and journal between the application and OTA selection partitions.
+
+To prepare the same bundle locally after `idf.py build`:
 
 ```sh
-python3 tools/prepare_cloud_nvs.py /path/outside/workspace/tracker.json
+python3 -m unittest discover -s tools -p 'test_package_firmware.py'
+python3 tools/package_firmware.py --output /tmp/spurenleser-usb-bundle
 ```
 
-The script generates private `.nvs.csv` and `.nvs.bin` files beside the input.
-The image seeds the `cloud` NVS namespace with a device token and claim key.
-Write the image at `0x9000` only when provisioning a clean tracker. This write
-replaces that tracker's NVS partition, including any settings it contains.
-Run this command only after confirming the board is clean.
-
-```sh
-python3 -m esptool --chip esp32 --port PORT write-flash 0x9000 /path/outside/workspace/tracker.nvs.bin
-```
-
-Keep these files and full flash backups out of Git.
-
-With the tracker nearby, use the Android app to complete Bluetooth setup,
-save owner and network settings and claim the device in the backend. The app
-can read the SIM's subscriber number when the modem provides it through
-`AT+CNUM`. Enter it manually if the SIM has no stored number. See the
-[BLE onboarding exchange](ble-protocol.md) and [SMS setup](commands.md).
+Use an empty output directory. The script records the checked-out Git commit;
+CI records the exact workflow commit through `GITHUB_SHA`.
 
 ## Hardware checks
 

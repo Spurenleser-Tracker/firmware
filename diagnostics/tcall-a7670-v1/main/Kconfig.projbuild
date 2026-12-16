@@ -1,0 +1,5 @@
+config DIAG_LOG_POSITION
+    bool "Print GNSS position on the USB console"
+    default n
+    help
+        Enable only for private measurements. Serial logs will contain coordinates.

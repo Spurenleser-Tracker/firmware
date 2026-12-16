@@ -3,13 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
 cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g \
-  -fsanitize=address,undefined -I../main ../main/tracker.c core_test.c -lcrypto -o build/core_test
+  -fsanitize=address,undefined -I../main ../main/tracker.c ../main/power_policy.c core_test.c -lcrypto -o build/core_test
 ASAN_OPTIONS=detect_leaks=0 ./build/core_test
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
   ../main/sms_pdu.c pdu_test.c -o build/pdu_test
 ASAN_OPTIONS=detect_leaks=0 ./build/pdu_test
 cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
-  -Ifakes -I../main ../main/tracker.c ../main/runtime.c ../main/settings_report.c runtime_test.c -lcrypto -o build/runtime_test
+  -Ifakes -I../main ../main/tracker.c ../main/power_policy.c ../main/runtime.c ../main/settings_report.c runtime_test.c -lcrypto -o build/runtime_test
 ASAN_OPTIONS=detect_leaks=0 ./build/runtime_test
 cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
   -DTRACKER_LOG_TEST -Ifakes -I../main ../main/modem.c ../main/sms_pdu.c modem_test.c -lm -o build/modem_test
@@ -53,3 +53,15 @@ ASAN_OPTIONS=detect_leaks=0 ./build/retry_policy_test
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined \
   -Isignature_fakes -I../main ../main/ota_signature.c ota_signature_test.c -lcrypto -o build/ota_signature_test
 ASAN_OPTIONS=detect_leaks=0 ./build/ota_signature_test
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
+  ../main/status_led_policy.c ../main/power_policy.c status_led_policy_test.c -o build/status_led_policy_test
+ASAN_OPTIONS=detect_leaks=0 ./build/status_led_policy_test
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -Ifakes -I../main \
+  ../main/cloud.c cloud_test.c -lcrypto -o build/cloud_test
+ASAN_OPTIONS=detect_leaks=0 ./build/cloud_test
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -DTRACKER_TCALL \
+  -Ifakes -I../main ../main/motion_policy.c a7670_test.c -lm -o build/a7670_test
+ASAN_OPTIONS=detect_leaks=0 ./build/a7670_test

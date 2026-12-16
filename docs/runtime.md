@@ -8,21 +8,81 @@ under USB power. Two low readings 100 ms apart infer external power. ADC
 failure or an implausible voltage leaves the source unknown. Check the
 estimate on battery power and verify the voltage with a multimeter.
 
-| Power and motion state | Position interval | Upload schedule | Deep sleep |
-| --- | --- | --- | --- |
-| External power, any motion state | 30 seconds | 120 seconds | No |
-| Battery 50–100%, moving | 30 seconds | 120 seconds | No |
-| Battery 50–100%, stationary or unknown motion | 300 seconds | Each cycle | Between cycles |
-| Battery below 50%, or unknown power or charge | 900 seconds | Each cycle | Between cycles |
+Since firmware 0.13.0 the timing is stored with the settings and set with
+`SET` over SMS, Bluetooth or the server. `GET TIMING` returns it, and the
+server settings snapshot includes it. The defaults are the work profile:
 
-These are target intervals. A single modem task owns GNSS, SMS and data
+| Power and motion state | Parameter | Default | Range |
+| --- | --- | --- | --- |
+| External power, stationary or unknown motion: point every N seconds | `EXT_RECORD` | 30 | 5–3600 |
+| External power, moving: point every N seconds, plus a point at each turn | `EXT_MOVING_RECORD` | 10 | 2–600 |
+| External power: upload every N seconds | `EXT_SEND` | 600 | 30–86400 |
+| Battery at or above `LOW_BATTERY`: wake and fix every N seconds | `BAT_RECORD` | 300 | 60–86400 |
+| Battery at or above `LOW_BATTERY`: upload after every Nth fix | `BAT_SEND_EVERY` | 4 | 1–96 |
+| Battery below `LOW_BATTERY`, or unknown power or charge: fix every N seconds | `LOW_RECORD` | 900 | 60–86400 |
+| Battery below `LOW_BATTERY`: upload after every Nth fix | `LOW_SEND_EVERY` | 4 | 1–96 |
+| Low battery threshold, percent | `LOW_BATTERY` | 50 | 1–99 |
+
+With the defaults the tracker uploads every 10 minutes on external power,
+every 20 minutes on a charged battery and every hour below 50%. On battery a
+wake without an upload takes a fix, checks SMS and sleeps without opening a
+data session; the fixes wait in the journal. A failed battery upload is retried
+at the next wake, and a cold start uploads at the first wake. Server commands,
+including a new profile, reach a battery tracker at its next upload. Settings
+saved by older firmware are upgraded in place with the default timing.
+
+### Live Tracking
+
+Firmware 0.13.7 recognizes Live Tracking on external power by the combination
+`EXT_RECORD=5`, `EXT_MOVING_RECORD=2`, `EXT_SEND=30`. Profiles send only timing
+values, so a custom profile with the same three values behaves identically.
+Changing any of them restores normal timed recording. Battery settings are unchanged.
+
+After initial GNSS acquisition and settling, the tracker polls once per second
+while the modem is available. The first settled position counts toward the four
+fresh positions required to start an upload. Each later series starts after the
+previous exchange. Repeated timestamps, invalid fixes and failed journal writes
+do not count. After 30 seconds in the sampling loop it sends whatever is available
+and polls commands even if the fix was lost. Network retry delays still apply.
+Live positions carry `live: true` and bypass stop compression in the upload queue.
+One exchange can include other events, queued history and multiple requests.
+
+### Regular tracking
+
+Since firmware 0.13.1 a stop is uploaded as two positions per batch: every fix
+is still written to the journal, but positions that continue the same stay
+(`stay_fixes` above 1) between the first and the last of a batch are not sent.
+Battery, diagnostic and other records are sent unchanged. When movement starts,
+the batch carries the stop's first and last positions, then the moving ones.
+
+These are target intervals. Since firmware 0.12.4 the battery never stays awake
+for motion: it sleeps between periodic fixes even while moving, to save charge.
+On external power a moving tracker samples GNSS every 2 seconds and records a
+point every 10 seconds, or sooner when the course over ground turns by 30° or
+more at 10 km/h or faster. Uploads interrupt sampling for the length of the
+data session. The first fix of each wake is the median of several fixes taken
+after the receiver settles, and stationary fixes within 25 m are averaged
+across wakes. A wake fix outside that radius but within 70 m does not end
+the stay: the tracker keeps reporting the averaged position and accepts the
+move after three such fixes in a row. A single modem task owns GNSS, SMS and data
 sessions. A blocking radio operation can delay the next sample. The tracker
 skips missed samples. Boot and the end of commissioning provide a two-minute
 setup window when Bluetooth is enabled. During deep sleep the tracker cannot
 receive commands or detect motion or a power connection. A timer or manual
 reset wakes it.
 
-The tracker uses GNSS to classify motion. Two successive segments need
+On T-Call A7670E the receiver can report road speed on a desk. The tracker
+refines a stop center from the first five nearby fixes, then keeps it fixed.
+It reports zero speed and no course until departure. Outside 30 m it buffers
+the first fixes and probes every 2 s (1 s in Live Tracking). Two or more
+consistent fixes on the same side with at least 3 m outward progress confirm
+departure and release the buffered positions. A return inside the radius
+discards the excursion. Four nearby fixes outside without outward progress
+establish a new stop. The initial stationary window is 60 s, and stopping
+after a trip requires 180 s within 30 m. Short trips inside that radius
+can be suppressed.
+
+On T-SIM7000G two successive segments need
 at least 1.5 km/h reported speed and 8 m displacement to confirm movement.
 Initial stationary detection needs three quiet fixes over at least 60 seconds
 within a 20 m area. After movement, the stationary threshold is 180 seconds.
@@ -76,7 +136,14 @@ timeout if LTE is unavailable or roaming is disallowed. A roaming network
 always requires ROAMING ON. The firmware does not force an operator or change band masks.
 
 Telemetry, command polling, manifest checks and firmware downloads share the
-active connection. A failed data connection or HTTPS transport triggers one
+active connection. Since 0.13.7 the first eligible exchange after startup checks
+the manifest. Later checks wait at least an hour from the previous request,
+including failed attempts. RTC memory retains the timestamp through deep sleep.
+A cold boot or a backward clock correction permits a fresh check. No extra wake
+is scheduled. OTA transport failures leave acknowledged uploads successful and
+wait for the next hourly check.
+
+A failed data connection or command/telemetry HTTPS transport triggers one
 further exchange forced to GSM, after closing the first connection. This retry
 also applies if registration already fell back to GSM. There are at most two
 exchange attempts. Explicit HTTP errors, invalid ACKs, rejected images and
@@ -170,7 +237,7 @@ rg '(timing|http_timing):' serial.log
 | `cellular_connect` | Parent duration covering PPP setup, APN, network selection, packet attach and PPP negotiation |
 | `ppp_setup`, `apn` | Local PPP configuration and modem APN configuration |
 | `lte_select`, `lte_registration` | Mode change and polling until allowed LTE packet registration |
-| `gsm_registration` | GSM packet registration for ordinary exchanges or OTA fallback |
+| `gsm_registration` | GSM packet registration for ordinary exchanges or network fallback |
 | `packet_attach`, `modem_dial`, `ppp_negotiation` | Packet attachment, AT dial and PPP/IP establishment |
 | `commands` | Command polling and any pending command execution/result acknowledgement |
 | `ack_validate`, `ack_persist` | Telemetry acknowledgement validation and local cursor persistence |

@@ -1,3 +1,5 @@
+#include "usb_console.h"
+#include "board.h"
 #include <stdio.h>
 #include <string.h>
 #include "esp_log.h"
@@ -14,6 +16,7 @@
 #include "upload_queue.h"
 #include "retry_policy.h"
 #include "battery.h"
+#include "status_led.h"
 #include "firmware_identity.h"
 #include "ota.h"
 #include "power_policy.h"
@@ -75,10 +78,15 @@ static RTC_DATA_ATTR runtime_sleep_state_t retained_access;
 static RTC_DATA_ATTR modem_sleep_state_t retained_sms;
 static int battery_mv,battery_level;
 static unsigned cycle_seconds,send_seconds;
+static unsigned live_points;
+static uint64_t live_started;
 static bool tracking_moving;
 static retry_policy_t upload_retry;
 static RTC_DATA_ATTR retry_policy_t retained_retry;
 static RTC_DATA_ATTR uint32_t retained_retry_magic;
+static RTC_DATA_ATTR stay_anchor_t retained_stay;
+// On battery an upload follows every Nth periodic fix (power_send_every); kept across deep sleep.
+static RTC_DATA_ATTR uint32_t fixes_since_upload,fixes_since_upload_magic;
 static power_source_t saved_power,candidate_power;
 static uint64_t candidate_power_since;
 static uint64_t last_gnss_us;
@@ -130,7 +138,15 @@ static void sample_battery(void)
     power_reading_t reading=battery_read();
     power_source=first.source==reading.source?reading.source:POWER_SOURCE_UNKNOWN;
     battery_mv=reading.millivolts;battery_level=reading.percent;
+    status_led_power(power_source==POWER_SOURCE_EXTERNAL,power_source==POWER_SOURCE_BATTERY,battery_level);
     tracking_moving=tracking_state==MOTION_MOVING;
+    tracker_config_t config=runtime_config();power_set_timing(&config.timing);
+    if(!power_live_tracking(power_source)) {
+        live_started=0;live_points=0;
+    } else if(!live_started) {
+        live_started=esp_timer_get_time();
+        if(!upload_retry.failures)upload_retry.next_us=0;
+    }
     cycle_seconds=power_record_interval(power_source,battery_level,tracking_moving);
     send_seconds=power_send_interval(power_source,battery_level,tracking_moving);
     runtime_battery(battery_mv,battery_level,cycle_seconds,send_seconds,power_source==POWER_SOURCE_EXTERNAL);
@@ -148,10 +164,10 @@ static void sleep_until_next_cycle(uint64_t started)
     bool off=modem_power_off();
     ESP_LOGI("power","Modem power off confirmed=%u",off);
     uart_driver_delete(UART_NUM_1);
-    gpio_set_direction(GPIO_NUM_27,GPIO_MODE_INPUT);
+    gpio_set_direction(MODEM_TX,GPIO_MODE_INPUT);
     gpio_set_level(GPIO_NUM_4,0);gpio_set_direction(GPIO_NUM_4,GPIO_MODE_OUTPUT);
-    gpio_set_level(GPIO_NUM_25,0);gpio_set_direction(GPIO_NUM_25,GPIO_MODE_OUTPUT);
-    gpio_hold_en(GPIO_NUM_4);gpio_hold_en(GPIO_NUM_25);gpio_deep_sleep_hold_en();
+    gpio_set_level(MODEM_DTR,0);gpio_set_direction(MODEM_DTR,GPIO_MODE_OUTPUT);
+    gpio_hold_en(GPIO_NUM_4);gpio_hold_en(MODEM_DTR);gpio_deep_sleep_hold_en();
     sample_battery();
     if(!power_should_sleep(power_source)) {
         ESP_LOGI("power","External power connected during shutdown; restarting awake");
@@ -168,6 +184,7 @@ static void sleep_until_next_cycle(uint64_t started)
     modem_save_sleep(&retained_sms,(delay+999999)/1000000);
     ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(delay));
     ESP_LOGI("power","Deep sleep for %llu seconds; timer wake; interval=%u",(unsigned long long)(delay/1000000),cycle_seconds);
+    status_led_sleep();
     esp_deep_sleep_start();
 }
 static const char *tracking_name(void)
@@ -181,19 +198,85 @@ static bool read_fresh_fix(tracker_fix_t *fix)
     if(!modem_read_fix(fix) || fix->hdop>5 || !strcmp(last_fix_utc,fix->utc))return false;
     snprintf(last_fix_utc,sizeof(last_fix_utc),"%s",fix->utc);
     last_gnss_us=esp_timer_get_time();
+#ifdef CONFIG_TRACKER_USB_POSITION_LOG
+    ESP_LOGI("gnss","Fix UTC=%s latitude=%.6f longitude=%.6f HDOP=%.1f",
+        fix->utc,fix->latitude,fix->longitude,fix->hdop);
+#endif
+    status_led_fix();
     return true;
 }
-static void record_position(const tracker_fix_t *fix)
+// The first fix after a GNSS start is often tens of metres off while the receiver converges.
+// Skip the first seconds, then record the median of the next fixes.
+#define FIX_SETTLE_SKIP_US 10000000
+#define FIX_SETTLE_LIMIT_US 25000000
+#define FIX_SETTLE_SAMPLES 5
+#define FIX_SETTLE_MOVING_KMH 5.0
+static void settle_fix(tracker_fix_t *fix)
 {
+    double latitudes[FIX_SETTLE_SAMPLES],longitudes[FIX_SETTLE_SAMPLES];unsigned count=0;
+    uint64_t started=esp_timer_get_time();
+    while(count<FIX_SETTLE_SAMPLES && (uint64_t)esp_timer_get_time()-started<FIX_SETTLE_LIMIT_US) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        tracker_fix_t next={0};
+        if(!read_fresh_fix(&next))continue;
+        *fix=next;
+#ifdef TRACKER_TCALL
+        // At startup a stationary A7670E can briefly report road speed.
+        if(next.speed_kmh>FIX_SETTLE_MOVING_KMH || next.hdop>2) {
+            count=0;
+            continue;
+        }
+#else
+        if(next.speed_kmh>FIX_SETTLE_MOVING_KMH)return;
+#endif
+        if((uint64_t)esp_timer_get_time()-started<FIX_SETTLE_SKIP_US || next.hdop>2)continue;
+        latitudes[count]=next.latitude;longitudes[count]=next.longitude;count++;
+#ifdef TRACKER_TCALL
+        if(count==FIX_SETTLE_SAMPLES && !fix_cluster(latitudes,longitudes,count,10.0)) {
+            --count;
+            memmove(latitudes,latitudes+1,count*sizeof(double));
+            memmove(longitudes,longitudes+1,count*sizeof(double));
+        }
+#endif
+    }
+#ifdef TRACKER_TCALL
+    if(count<FIX_SETTLE_SAMPLES) {
+        ESP_LOGW("gnss","No stable window, using latest valid 3D fix");
+        return;
+    }
+#endif
+    if(fix_median(latitudes,longitudes,count,&fix->latitude,&fix->longitude))
+        ESP_LOGI("gnss","Settled fix from %u samples in %llu ms",count,(unsigned long long)((esp_timer_get_time()-started)/1000));
+}
+static void record_position(const tracker_fix_t *fix,bool wake_fix)
+{
+#ifdef TRACKER_TCALL
+    tracker_fix_t filtered=*fix;
+    if(tracking_state!=MOTION_MOVING) {
+        filtered.speed_kmh=0;
+        filtered.course=-1;
+    } else {
+        retained_stay.count=0;
+    }
+    fix=&filtered;
+#endif
     struct tm utc={0};
     if(sscanf(fix->utc,"%4d%2d%2d%2d%2d%2d",&utc.tm_year,&utc.tm_mon,&utc.tm_mday,&utc.tm_hour,&utc.tm_min,&utc.tm_sec)==6 && utc.tm_year>=2025) {
         utc.tm_year-=1900;utc.tm_mon--;struct timeval wall={.tv_sec=mktime(&utc)};settimeofday(&wall,NULL);
     }
-    char data[320];
-    snprintf(data,sizeof(data),"{\"latitude\":%.6f,\"longitude\":%.6f,\"speed_kmh\":%.3f,\"valid\":true,\"battery_mv\":%d,\"battery_percent\":%d,\"cycle_seconds\":%u,\"power_source\":\"%s\",\"tracking_mode\":\"%s\",\"send_seconds\":%u,\"hdop\":%.1f}",
-        fix->latitude,fix->longitude,fix->speed_kmh,battery_mv,battery_level,cycle_seconds,power_source_name(),tracking_name(),send_seconds,fix->hdop);
+    double latitude=fix->latitude,longitude=fix->longitude;
+    stay_observe(&retained_stay,wake_fix,fix->speed_kmh,&latitude,&longitude);
+    bool live=power_live_tracking(power_source);
+    char data[384];
+    snprintf(data,sizeof(data),"{\"latitude\":%.6f,\"longitude\":%.6f,\"speed_kmh\":%.3f,\"valid\":true,\"battery_mv\":%d,\"battery_percent\":%d,\"cycle_seconds\":%u,\"power_source\":\"%s\",\"tracking_mode\":\"%s\",\"send_seconds\":%u,\"hdop\":%.1f,\"course\":%.0f,\"stay_fixes\":%u%s}",
+        latitude,longitude,fix->speed_kmh,battery_mv,battery_level,cycle_seconds,power_source_name(),tracking_name(),send_seconds,fix->hdop,fix->course,(unsigned)retained_stay.count,live?",\"live\":true":"");
     if(!journal_append("gnss","position",fix->utc,data))ESP_LOGE("tracker","Position journal write failed");
-    runtime_fix(fix);
+    else if(live)live_points++;
+    tracker_fix_t reported=*fix;reported.latitude=latitude;reported.longitude=longitude;
+    runtime_fix(&reported);
+#if defined(TRACKER_TCALL) && defined(CONFIG_TRACKER_USB_POSITION_LOG)
+    ESP_LOGI("gnss","Position UTC=%s latitude=%.6f longitude=%.6f",fix->utc,latitude,longitude);
+#endif
 }
 static void record_battery(bool found)
 {
@@ -220,10 +303,16 @@ static void send_pending(void)
         queue.pending_records,queue.pending_bytes,queue_ok?"true":"false",queue.truncated?"true":"false");
     diagnostic_event("diagnostics",data);
     upload_result_t result=uploader_run(&config);
+    if(result.kind!=UPLOAD_SKIPPED) {
+        status_led_set(STATUS_LED_OFFLINE,result.kind!=UPLOAD_SUCCESS);
+        status_led_set(STATUS_LED_UPLOAD_ERROR,result.kind==UPLOAD_STORAGE_FAILED);
+    }
+    bool live=power_live_tracking(power_source);
+    if(live) {live_points=0;live_started=esp_timer_get_time();}
     unsigned wait=send_seconds;
     bool sim,sms,registered;modem_state(&sim,&sms,&registered);
     bool link_failure=result.kind==UPLOAD_CONNECT_FAILED || (result.kind==UPLOAD_TRANSPORT_FAILED && !registered);
-    if(result.kind==UPLOAD_SUCCESS)retry_succeeded(&upload_retry,now,send_seconds);
+    if(result.kind==UPLOAD_SUCCESS) {retry_succeeded(&upload_retry,now,live?0:send_seconds);fixes_since_upload=0;}
     else if(result.kind!=UPLOAD_SKIPPED)wait=retry_failed(&upload_retry,esp_timer_get_time(),send_seconds,link_failure);
     else upload_retry.next_us=esp_timer_get_time()+(uint64_t)send_seconds*1000000;
     snprintf(data,sizeof(data),"{\"result\":%u,\"http_status\":%d,\"acknowledged\":%u,\"failures\":%u,\"next_retry_seconds\":%u}",
@@ -252,10 +341,17 @@ static bool follow_motion(const tracker_fix_t *first,uint64_t *cycle_started)
 {
     motion_tracker_t motion;motion_reset(&motion);
     uint64_t now=esp_timer_get_time(),probe_started=now,last_good=now,last_sample=now;
-    uint64_t next_sample=now+30000000,next_upload=now+120000000,next_sms=now+15000000;
+    uint64_t next_sample=now+30000000,next_upload=now+(uint64_t)send_seconds*1000000,next_sms=now+15000000;
+    bool was_live=power_live_tracking(power_source);
+    if(was_live)live_started=now;
     motion_observe(&motion,now,true,first->latitude,first->longitude,first->speed_kmh);
     tracker_fix_t pending[4];unsigned pending_count=0;
     bool found=true,was_moving=false,continuous=power_source==POWER_SOURCE_EXTERNAL;
+    // Outside Live Tracking, a moving tracker samples every 2 s and records every EXT_MOVING_RECORD
+    // seconds plus a point at each turn, so the track follows the road instead of cutting corners.
+    // Otherwise it samples at most every 30 s, the cadence motion detection needs, and records
+    // every EXT_RECORD seconds.
+    uint64_t last_record=now;double recorded_course=first->course;
     uint64_t unknown_since=0;
     for(;;) {
         sync_settings();
@@ -268,23 +364,61 @@ static bool follow_motion(const tracker_fix_t *first,uint64_t *cycle_started)
         if(!power_motion_enabled(power_source,battery_level))break;
         if(power_source!=POWER_SOURCE_EXTERNAL && tracking_state==MOTION_STATIONARY)break;
         continuous=continuous || power_source==POWER_SOURCE_EXTERNAL;
+        bool live=power_live_tracking(power_source);
+        if(live!=was_live) {
+            next_sample=now;
+            next_upload=now+(uint64_t)send_seconds*1000000;
+            was_live=live;
+        }
+        bool dense=power_source==POWER_SOURCE_EXTERNAL && tracking_moving;
+#ifdef TRACKER_TCALL
+        if(motion.moving_segments)dense=true;
+#endif
+        const power_timing_t *timing=power_timing();
+        uint64_t every=(uint64_t)(dense?timing->ext_moving_record:timing->ext_record)*1000000;
+        uint64_t period=live?1000000:dense?2000000:every<30000000?every:30000000;
+        if((live || dense) && next_sample>last_sample+period)next_sample=last_sample+period;
         if(now>=next_sample) {
             tracker_fix_t fix={0};found=read_fresh_fix(&fix);
             last_sample=esp_timer_get_time();
             // Skip missed deadlines after a blocking modem operation, never invent catch-up points.
-            next_sample+=((last_sample-next_sample)/30000000+1)*30000000;
+            if(live)next_sample=(now-next_sample>=period?now:next_sample)+period;
+            else next_sample+=((last_sample-next_sample)/period+1)*period;
             motion_state_t previous=tracking_state;
             tracking_state=motion_observe(&motion,last_sample,found,fix.latitude,fix.longitude,fix.speed_kmh);
             tracking_moving=tracking_state==MOTION_MOVING;
             sample_battery();
-            if(found) {
-                last_good=last_sample;
-                if(tracking_moving || power_source==POWER_SOURCE_EXTERNAL) {
-                    for(unsigned i=0;i<pending_count;i++)record_position(&pending[i]);
+            bool publish=found;
+            if(found)last_good=last_sample;
+#ifdef TRACKER_TCALL
+            if(!tracking_moving) {
+                if(motion.moving_segments) {
+                    if(motion.moving_segments==1)pending_count=0;
+                    if(found && pending_count<sizeof(pending)/sizeof(pending[0]))pending[pending_count++]=fix;
+                    publish=false;
+                } else {
                     pending_count=0;
-                    record_position(&fix);was_moving=was_moving || tracking_moving;
+                    fix.latitude=motion.anchor_latitude;
+                    fix.longitude=motion.anchor_longitude;
+                }
+            }
+#endif
+            if(publish) {
+                if(tracking_moving || power_source==POWER_SOURCE_EXTERNAL) {
+                    bool pending_flushed=pending_count>0;
+                    for(unsigned i=0;i<pending_count;i++)record_position(&pending[i],false);
+                    pending_count=0;
+                    uint64_t since=last_sample-last_record;
+                    // One second of slack keeps a 30 s record interval from drifting to 60 s.
+                    bool due=live || since+1000000>=every || pending_flushed
+                        || (dense && since>=3000000 && turn_detected(recorded_course,fix.course,fix.speed_kmh));
+                    if(due) {
+                        record_position(&fix,false);
+                        last_record=last_sample;recorded_course=fix.course;
+                    }
+                    was_moving=was_moving || tracking_moving;
                 } else if(tracking_state==MOTION_STATIONARY) {
-                    if(was_moving)record_position(&fix);
+                    if(was_moving)record_position(&fix,false);
                 } else if(pending_count<sizeof(pending)/sizeof(pending[0]))pending[pending_count++]=fix;
             }
             if(previous!=tracking_state)ESP_LOGI("motion","State=%s; record=%u send=%u seconds",tracking_name(),cycle_seconds,send_seconds);
@@ -297,8 +431,10 @@ static bool follow_motion(const tracker_fix_t *first,uint64_t *cycle_started)
             ESP_LOGI("motion","Observation inconclusive; returning to periodic checks");
             break;
         }
-        if((tracking_moving || power_source==POWER_SOURCE_EXTERNAL) && now>=next_upload) {
-            next_upload=now+120000000;
+        live=power_live_tracking(power_source);
+        bool due=live?live_upload_due(live_points,now-live_started):now>=next_upload;
+        if((tracking_moving || power_source==POWER_SOURCE_EXTERNAL) && due && (!live || retry_due(&upload_retry,now))) {
+            next_upload=now+(uint64_t)send_seconds*1000000;
             record_battery(found);
             send_pending();
             continue;
@@ -317,18 +453,38 @@ static void modem_task(void *arg)
     bool ready=false;
     tracker_config_t config=runtime_config();
     bool commissioning=!config.phones[0][0];
-    bool timer_wake=(esp_sleep_get_wakeup_causes() & (1ULL<<ESP_SLEEP_WAKEUP_TIMER))!=0;
-    int64_t grace=timer_wake?0:120000000;
+    bool sleep_wake=esp_reset_reason()==ESP_RST_DEEPSLEEP;
+    int64_t grace=sleep_wake?0:STATUS_LED_STARTUP_MS*1000;
     for(;;) {
         tracking_moving=false;tracking_state=MOTION_UNKNOWN;
         sample_battery();
-        if(!ready)ready=modem_start()==ESP_OK;
+        if(!ready) {
+            esp_err_t start=modem_start();
+            if(start!=ESP_OK) {
+                // One full power cycle before giving up the wake; each failure is journaled.
+                char data[96];
+                snprintf(data,sizeof(data),"{\"stage\":\"modem_start\",\"error\":%d,\"retry\":true}",(int)start);
+                diagnostic_event("diagnostics",data);
+                start=modem_recover(2)?ESP_OK:ESP_FAIL;
+                if(start!=ESP_OK) {
+                    snprintf(data,sizeof(data),"{\"stage\":\"modem_start\",\"error\":%d,\"retry\":false}",(int)start);
+                    diagnostic_event("diagnostics",data);
+                }
+            }
+            ready=start==ESP_OK;
+            status_led_set(STATUS_LED_MODEM_ERROR,!ready);
+        }
         ota_confirm_running(journal_ready && ready);
         uint64_t search_started=esp_timer_get_time();
         uint64_t deadline=search_started+120000000;
         tracker_fix_t fix={0};bool found=false;
         if(ready) {
+#ifdef TRACKER_TCALL
+            poll_sms();
+            uint64_t next_sms=esp_timer_get_time()+15000000;
+#else
             uint64_t next_sms=0;
+#endif
             while((uint64_t)esp_timer_get_time()<deadline) {
                 sync_settings();
                 if(read_fresh_fix(&fix)) {found=true;break;}
@@ -342,13 +498,23 @@ static void modem_task(void *arg)
         if(!found)gnss_failures++;
         sample_battery();
         if(found) {
-            record_position(&fix);
+            settle_fix(&fix);
+            record_position(&fix,true);
             if(power_motion_enabled(power_source,battery_level))found=follow_motion(&fix,&started);
         }
         record_battery(found);
+        unsigned send_every=power_send_every(power_source,battery_level);
+        bool upload_due=!send_every;
+        if(send_every) {
+            if(fixes_since_upload<UINT32_MAX)fixes_since_upload++;
+            // Battery uploads by fix count; a failed upload is retried at the next wake.
+            upload_due=fixes_since_upload>=send_every;
+            if(upload_due)upload_retry.next_us=0;
+            ESP_LOGI("upload","Fix %u of %u before upload",(unsigned)(fixes_since_upload<send_every?fixes_since_upload:send_every),send_every);
+        }
         if(ready) {
             poll_sms();
-            send_pending();
+            if(upload_due)send_pending();
         }
         // OTA and upload finish before this task can enter the sleep path.
         uint64_t next_sms=0;
@@ -358,7 +524,11 @@ static void modem_task(void *arg)
             uint64_t now_us=esp_timer_get_time();
             config=runtime_config();
             if(!config.phones[0][0])commissioning=true;
-            else if(commissioning) {commissioning=false;grace=now_us+120000000;}
+            else if(commissioning) {
+                commissioning=false;
+                uint64_t configured_grace=now_us+120000000;
+                if(configured_grace>(uint64_t)grace)grace=configured_grace;
+            }
             power_cycle_action_t action=power_cycle_action(power_source,commissioning,now_us<(uint64_t)grace,
                 now_us-started,battery_level);
             if(action==POWER_CYCLE_SLEEP) {sleep_until_next_cycle(started);continue;}
@@ -371,6 +541,9 @@ static void modem_task(void *arg)
 }
 void app_main(void)
 {
+    gpio_deep_sleep_hold_dis();
+    esp_err_t led_error=status_led_init(esp_reset_reason()!=ESP_RST_DEEPSLEEP);
+    if(led_error!=ESP_OK)ESP_LOGE("status_led","Initialization failed: %s",esp_err_to_name(led_error));
     setenv("TZ","UTC0",1);tzset();
     ESP_ERROR_CHECK(nvs_flash_init());
     ota_boot_check();
@@ -380,9 +553,14 @@ void app_main(void)
         runtime_resume_sleep(&retained_access);modem_resume_sleep(&retained_sms);
         if(retained_retry_magic==0x53505239) {upload_retry=retained_retry;upload_retry.next_us+=esp_timer_get_time();}
     }
-    gpio_deep_sleep_hold_dis();gpio_hold_dis(GPIO_NUM_4);gpio_hold_dis(GPIO_NUM_25);
+    if(!(esp_sleep_get_wakeup_causes() & (1ULL<<ESP_SLEEP_WAKEUP_TIMER)) || fixes_since_upload_magic!=0x55504c44) {
+        // A cold start uploads at the first cycle.
+        fixes_since_upload=UINT32_MAX;fixes_since_upload_magic=0x55504c44;
+    }
+    gpio_hold_dis(GPIO_NUM_4);gpio_hold_dis(MODEM_DTR);
     sample_battery();
     journal_ready=journal_mount()==ESP_OK;
+    status_led_set(STATUS_LED_STORAGE_ERROR,!journal_ready);
     nvs_handle_t diagnostic_cache;uint8_t previous_power=0;
     if(nvs_open("diagnostics",NVS_READONLY,&diagnostic_cache)==ESP_OK) {
         if(nvs_get_u8(diagnostic_cache,"power",&previous_power)==ESP_OK && previous_power<=POWER_SOURCE_EXTERNAL)saved_power=(power_source_t)previous_power;
@@ -395,6 +573,7 @@ void app_main(void)
         ESP_LOGE("tracker","Boot journal write failed");
     storage_status();
     bootloader_random_disable();
+    usb_console_start();
     ESP_LOGI("tracker","Firmware %s; board=%s; storage=%s; automatic power and OTA enabled",TRACKER_FIRMWARE_VERSION,TRACKER_BOARD_ID,journal_backend());
     if(xTaskCreate(modem_task,"modem",16384,NULL,4,NULL)!=pdPASS) abort();
     bool running=false;
@@ -407,7 +586,9 @@ void app_main(void)
         }
         tracker_config_t config=runtime_config();
         if(config.bluetooth && !running) {
-            if(tracker_ble_start()==ESP_OK) running=true;
+            esp_err_t error=tracker_ble_start();
+            status_led_set(STATUS_LED_BLE_ERROR,error!=ESP_OK);
+            if(error==ESP_OK)running=true;
             else ESP_LOGE("tracker","BLE start failed");
         }
         if(!config.bluetooth && running) {

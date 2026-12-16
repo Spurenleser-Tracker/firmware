@@ -25,6 +25,78 @@ void motion_reset(motion_tracker_t *tracker)
     tracker->state = MOTION_UNKNOWN;
 }
 
+#ifdef TRACKER_TCALL
+#define TCALL_RADIUS_M 30.0
+
+static void start_cluster(motion_tracker_t *tracker,uint64_t now,double lat,double lon)
+{
+    tracker->have_anchor=true;
+    tracker->anchor_latitude=lat;
+    tracker->anchor_longitude=lon;
+    tracker->quiet_start_us=now;
+    tracker->quiet_fixes=1;
+    tracker->moving_segments=0;
+}
+
+motion_state_t motion_observe(motion_tracker_t *tracker,uint64_t now,bool valid,
+                              double lat,double lon,double speed_kmh)
+{
+    // A7670E can report road speeds while stationary even at HDOP below 1.
+    if(!valid || !isfinite(lat) || !isfinite(lon) || fabs(lat)>90 || fabs(lon)>180 ||
+       !isfinite(speed_kmh) || speed_kmh<0) {
+        tracker->moving_segments=0;
+        // A missing 1 Hz sample is common. Only a prolonged gap breaks the stop window.
+        return tracker->state;
+    }
+    if(tracker->have_point && now<=tracker->last_time_us)return tracker->state;
+    if(tracker->have_point && now-tracker->last_time_us>MAX_GAP_US) {
+        tracker->moving_segments=0;
+        if(tracker->state!=MOTION_STATIONARY)tracker->have_anchor=false;
+    }
+    double radius=distance_m(tracker->anchor_latitude,tracker->anchor_longitude,lat,lon);
+    if(!tracker->have_anchor || (tracker->state==MOTION_MOVING && radius>TCALL_RADIUS_M)) {
+        start_cluster(tracker,now,lat,lon);
+    } else if(radius<=TCALL_RADIUS_M) {
+        tracker->moving_segments=0;
+        // Refine the startup estimate, then freeze it so a slow walk cannot drag the anchor.
+        if(tracker->quiet_fixes<5 && tracker->state!=MOTION_MOVING) {
+            double weight=1.0/(tracker->quiet_fixes+1);
+            tracker->anchor_latitude+=(lat-tracker->anchor_latitude)*weight;
+            tracker->anchor_longitude+=(lon-tracker->anchor_longitude)*weight;
+        }
+        tracker->quiet_fixes++;
+        uint64_t required=tracker->state==MOTION_MOVING?STOP_QUIET_US:INITIAL_QUIET_US;
+        if(tracker->quiet_fixes>=3 && now-tracker->quiet_start_us>=required)
+            tracker->state=MOTION_STATIONARY;
+    } else {
+        double previous=distance_m(tracker->anchor_latitude,tracker->anchor_longitude,
+                                   tracker->last_latitude,tracker->last_longitude);
+        double step=distance_m(tracker->last_latitude,tracker->last_longitude,lat,lon);
+        double limit=MAX_PLAUSIBLE_SPEED_KMH*(now-tracker->last_time_us)/3600000.0+TCALL_RADIUS_M;
+        // Two outward fixes must point to the same side of the stop. A nearby cluster
+        // beyond the boundary can also be a short move followed by a stop.
+        bool consistent=tracker->moving_segments && step<=limit && step*step<radius*radius+previous*previous;
+        if(consistent && radius>=tracker->departure_radius+3.0) {
+            tracker->state=MOTION_MOVING;
+            start_cluster(tracker,now,lat,lon);
+        } else if(consistent && step<=TCALL_RADIUS_M && tracker->moving_segments>=3) {
+            tracker->state=MOTION_STATIONARY;
+            start_cluster(tracker,now,lat,lon);
+        } else {
+            if(consistent && step<=TCALL_RADIUS_M)tracker->moving_segments++;
+            else {
+                tracker->departure_radius=radius;
+                tracker->moving_segments=1;
+            }
+        }
+    }
+    tracker->have_point=true;
+    tracker->last_time_us=now;
+    tracker->last_latitude=lat;
+    tracker->last_longitude=lon;
+    return tracker->state;
+}
+#else
 static void reset_quiet(motion_tracker_t *tracker)
 {
     tracker->have_anchor = false;
@@ -110,7 +182,93 @@ motion_state_t motion_observe(motion_tracker_t *tracker, uint64_t now_us, bool v
     return tracker->state;
 }
 
+#endif
+
 bool motion_probe_active(const motion_tracker_t *tracker)
 {
     return tracker->state != MOTION_STATIONARY;
+}
+
+static double median_of(const double *values, unsigned count)
+{
+    double sorted[FIX_MEDIAN_MAX];
+    for (unsigned i = 0; i < count; i++) {
+        unsigned j = i;
+        for (; j > 0 && sorted[j - 1] > values[i]; j--) sorted[j] = sorted[j - 1];
+        sorted[j] = values[i];
+    }
+    return count % 2 ? sorted[count / 2] : (sorted[count / 2 - 1] + sorted[count / 2]) / 2.0;
+}
+
+bool fix_median(const double *latitudes, const double *longitudes, unsigned count,
+                double *latitude, double *longitude)
+{
+    if (count == 0 || count > FIX_MEDIAN_MAX) return false;
+    *latitude = median_of(latitudes, count);
+    *longitude = median_of(longitudes, count);
+    return true;
+}
+
+bool fix_cluster(const double *latitudes,const double *longitudes,unsigned count,double radius)
+{
+    double lat,lon;
+    if(!fix_median(latitudes,longitudes,count,&lat,&lon))return false;
+    for(unsigned i=0;i<count;++i)
+        if(distance_m(lat,lon,latitudes[i],longitudes[i])>radius)return false;
+    return true;
+}
+
+#define STAY_MAGIC 0x53544159u
+
+static void stay_restart(stay_anchor_t *stay, uint32_t count, double latitude, double longitude)
+{
+    stay->magic = STAY_MAGIC;
+    stay->count = count;
+    stay->latitude = latitude;
+    stay->longitude = longitude;
+    stay->away = 0;
+}
+
+void stay_observe(stay_anchor_t *stay, bool wake_fix, double speed_kmh, double *latitude, double *longitude)
+{
+    bool moving = speed_kmh >= STAY_MOVING_KMH;
+    if (stay->magic != STAY_MAGIC || stay->count == 0) {
+        stay_restart(stay, moving ? 0 : 1, *latitude, *longitude);
+        return;
+    }
+    double distance = distance_m(stay->latitude, stay->longitude, *latitude, *longitude);
+    bool doubtful = wake_fix && distance <= STAY_FAR_M;
+    if (!doubtful && (moving || distance > STAY_RADIUS_M)) {
+        stay_restart(stay, moving ? 0 : 1, *latitude, *longitude);
+        return;
+    }
+    if (distance > STAY_RADIUS_M) {
+        stay->away++;
+        if (stay->away == 1) {
+            stay->away_latitude = *latitude;
+            stay->away_longitude = *longitude;
+        } else {
+            stay->away_latitude += (*latitude - stay->away_latitude) / stay->away;
+            stay->away_longitude += (*longitude - stay->away_longitude) / stay->away;
+        }
+        if (stay->away >= STAY_LEAVE_FIXES)
+            stay_restart(stay, 1, stay->away_latitude, stay->away_longitude);
+        *latitude = stay->latitude;
+        *longitude = stay->longitude;
+        return;
+    }
+    stay->away = 0;
+    if (stay->count < STAY_MAX_WEIGHT) stay->count++;
+    stay->latitude += (*latitude - stay->latitude) / stay->count;
+    stay->longitude += (*longitude - stay->longitude) / stay->count;
+    *latitude = stay->latitude;
+    *longitude = stay->longitude;
+}
+
+bool turn_detected(double recorded_course, double course, double speed_kmh)
+{
+    if (recorded_course < 0 || course < 0 || speed_kmh < TURN_MIN_SPEED_KMH) return false;
+    double delta = fabs(course - recorded_course);
+    if (delta > 180.0) delta = 360.0 - delta;
+    return delta >= TURN_MIN_DEGREES;
 }

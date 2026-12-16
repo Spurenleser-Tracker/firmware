@@ -1,3 +1,5 @@
+#include "status_led.h"
+void status_led_set(status_led_flag_t flag, bool enabled) {(void)flag;(void)enabled;}
 #include "journal_platform.h"
 #include "storage.h"
 #include "flash_ring.h"

@@ -1,9 +1,11 @@
+#include "status_led.h"
 #include "ota.h"
 #include "battery.h"
 #include "cellular.h"
 #include "firmware_identity.h"
 #include "ota_policy.h"
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_app_format.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
@@ -22,6 +24,7 @@
 
 #define IMAGE_PREFIX (sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t)+sizeof(esp_app_desc_t)+sizeof(firmware_compatibility_t))
 #define DOWNLOAD_BUDGET_US 600000000LL
+static RTC_DATA_ATTR time_t last_manifest_attempt;
 static atomic_bool unconfirmed;
 static esp_timer_handle_t startup_timer;
 static esp_timer_handle_t operation_timer;
@@ -53,8 +56,12 @@ static void operation_stop(void)
 static bool safe_power(void)
 {
     power_reading_t reading=battery_read();
+#ifdef TRACKER_TCALL
+    return reading.source==POWER_SOURCE_EXTERNAL;
+#else
     return reading.measurement_valid && (reading.source==POWER_SOURCE_EXTERNAL ||
         (reading.source==POWER_SOURCE_BATTERY && reading.percent>70 && reading.percent<=100));
+#endif
 }
 static void startup_expired(void *arg)
 {
@@ -207,10 +214,12 @@ static bool download(const char *url,const char *authorization,const manifest_t 
     int64_t started=esp_timer_get_time();
     ESP_LOGI("ota","Starting release=%lu size=%lu",(unsigned long)manifest->release,(unsigned long)manifest->size);
     if(!operation_start(DOWNLOAD_BUDGET_US)){ESP_LOGW("ota","Aborted: reason=deadline_guard");log_stage("ota_download",started);return true;}
+    status_led_set(STATUS_LED_OTA_ERROR,false);
+    status_led_set(STATUS_LED_OTA,true);
     int64_t deadline=esp_timer_get_time()+DOWNLOAD_BUDGET_US;
     stream_timing_t timing;
     esp_http_client_handle_t client=request_open(url,authorization,NULL,&timing);
-    if(!client){operation_stop();log_http("ota_image",&timing);log_stage("ota_download",started);return !timing.transport_failed;}
+    if(!client){status_led_set(STATUS_LED_OTA,false);status_led_set(STATUS_LED_OTA_ERROR,true);operation_stop();log_http("ota_image",&timing);log_stage("ota_download",started);return !timing.transport_failed;}
     unsigned char *buffer=malloc(4096);
     esp_ota_handle_t ota=0;bool begun=false;
     const char *reason=buffer?NULL:"memory";
@@ -276,6 +285,7 @@ static bool download(const char *url,const char *authorization,const manifest_t 
         nvs_set_u32(cache,"partition",partition->address)!=ESP_OK || nvs_commit(cache)!=ESP_OK))reason="state_write";
     if(!reason && esp_ota_set_boot_partition(partition)!=ESP_OK)reason="boot_selection";
     if(reason) {
+        status_led_set(STATUS_LED_OTA,false);status_led_set(STATUS_LED_OTA_ERROR,true);
         ESP_LOGW("ota","Aborted: reason=%s written=%lu/%lu",reason,(unsigned long)total,(unsigned long)manifest->size);
         operation_stop();log_stage("ota_download",started);return strncmp(reason,"network_",8)!=0;
     }
@@ -289,6 +299,7 @@ static bool download(const char *url,const char *authorization,const manifest_t 
 bool ota_check(const tracker_config_t *config,const char *authorization,bool external_power,int battery_percent)
 {
     const char *server=config->server;
+    if(!ota_manifest_due(last_manifest_attempt,time(NULL)))return true;
     if(atomic_load(&unconfirmed) || (!external_power && !(battery_percent>70 && battery_percent<=100)) || !safe_power())return true;
     if(strncmp(server,"https://",8) || strlen(server)>=128 || strpbrk(server,"@?#\\\r\n\t "))return true;
     const char *path=strchr(server+8,'/');size_t origin_length=path?(size_t)(path-server):strlen(server);
@@ -306,6 +317,7 @@ bool ota_check(const tracker_config_t *config,const char *authorization,bool ext
     char url[256];size_t end=strlen(server);while(end && server[end-1]=='/')end--;
     snprintf(url,sizeof(url),"%.*s/v1/device/firmware/check",(int)end,server);
     if(!operation_start(45000000)){free(body);nvs_close(cache);return true;}
+    last_manifest_attempt=time(NULL);
     ESP_LOGI("ota","Checking update; current release=%u",TRACKER_FIRMWARE_RELEASE);
     int64_t started=esp_timer_get_time();
     int64_t deadline=started+45000000;

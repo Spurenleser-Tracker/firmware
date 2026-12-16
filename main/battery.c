@@ -7,6 +7,9 @@
 
 power_reading_t battery_read(void)
 {
+#ifdef TRACKER_TCALL
+    return (power_reading_t){.source=POWER_SOURCE_EXTERNAL,.percent=-1};
+#else
     adc_oneshot_unit_handle_t unit;
     adc_oneshot_unit_init_cfg_t options={.unit_id=ADC_UNIT_1};
     if(adc_oneshot_new_unit(&options,&unit)!=ESP_OK)return power_reading(false,0);
@@ -28,4 +31,5 @@ power_reading_t battery_read(void)
     if(!ok)return power_reading(false,0);
     // R63/R62 are 100k/100k: battery voltage is twice ADC voltage.
     return power_reading(true,(sum+8)/16);
+#endif
 }

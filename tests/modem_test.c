@@ -1,3 +1,5 @@
+#include "status_led.h"
+void status_led_set(status_led_flag_t flag, bool enabled) {(void)flag;(void)enabled;}
 #include "modem.h"
 #include "runtime.h"
 #include "cellular.h"
@@ -39,10 +41,16 @@ static bool ignore_gnss,fail_delete;
 static unsigned baud;
 static bool data_mode=true;
 static unsigned dtr_hangups,power_pulses;
+static bool modem_off,modem_hung;
 int gpio_set_level(int pin,int level)
 {
     if(pin==25 && level) {data_mode=false;dtr_hangups++;}
-    if(pin==4 && level)power_pulses++;
+    if(pin==4 && level) {
+        power_pulses++;
+        // PWRKEY toggles power: a hung modem first switches off, the next pulse boots it clean.
+        if(modem_off)modem_off=false;
+        else {modem_off=true;modem_hung=false;}
+    }
     return 0;
 }
 esp_err_t uart_set_baudrate(int port,unsigned rate){(void)port;baud=rate;return ESP_OK;}
@@ -62,6 +70,7 @@ esp_err_t uart_param_config(int port,const uart_config_t *config){(void)port;ass
 esp_err_t uart_set_pin(int port,int tx,int rx,int rts,int cts){(void)port;(void)rts;(void)cts;assert(tx==27&&rx==26);return 0;}
 static void execute(void)
 {
+    if(modem_off || modem_hung)return;
     if(!strcmp(command,"AT")) {probes++;if(data_mode || baud!=115200) return;}
     if(!strcmp(command,"AT+CNMP?")){char text[48];snprintf(text,sizeof(text),"\r\n+CNMP: %d\r\nOK\r\n",cnmp);feed(text);}
     else if(!strcmp(command,"AT+CMNB?")){char text[48];snprintf(text,sizeof(text),"\r\n+CMNB: %d\r\nOK\r\n",cmnb);feed(text);}
@@ -130,9 +139,13 @@ int main(void)
     assert(!data_mode && dtr_hangups==1 && power_pulses==0);
     assert(cnmp==13 && cmnb==3 && network_writes==2);
     tracker_fix_t fix;assert(modem_read_fix(&fix));assert(fix.latitude==52 && fix.longitude==21);
-    assert(fix.hdop==-1);
+    assert(fix.hdop==-1 && fix.course==0);
     gnss_override="\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,4.0,0.0,1,,1.2,1.8,1.4,,12,8,,,,,\r\nOK\r\n";
     assert(modem_read_fix(&fix) && fix.hdop==1.2 && fix.speed_kmh==4.0);
+    gnss_override="\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,40.0,123.5,1,,0.8,1.8,1.4,,12,8,,,,,\r\nOK\r\n";
+    assert(modem_read_fix(&fix) && fix.course==123.5);
+    gnss_override="\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,40.0,,1,,0.8,1.8,1.4,,12,8,,,,,\r\nOK\r\n";
+    assert(modem_read_fix(&fix) && fix.course==-1);
     gnss_override="\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,4.0,0.0,1,,nan,1.8,1.4,,12,8,,,,,\r\nOK\r\n";
     assert(!modem_read_fix(&fix));gnss_override=NULL;
     modem_sms_poll(handle);
@@ -264,6 +277,21 @@ int main(void)
     fail_network_mode=false;assert(modem_start()==ESP_OK && cnmp==13);
 
     fail_delete=false;
+    const char *onboarding[]={"IDENTIFY","GET CLAIM"};
+    char onboarding_pdu[256];
+    fail_send=false;now+=3600LL*1000000;logs[0]=0;
+    for(unsigned i=0;i<2;i++) {
+        expected=onboarding[i];deleted=false;
+        snprintf(onboarding_pdu,sizeof(onboarding_pdu),"00000B912120550521F3000862122021000000%02X",(unsigned)strlen(expected)*2);
+        for(unsigned j=0;j<strlen(expected);j++)snprintf(onboarding_pdu+strlen(onboarding_pdu),5,"00%02X",(unsigned char)expected[j]);
+        pdu=onboarding_pdu;reply_override="OK id=121212121212 claim=claim_0123456789abcdef0123456789abcdef";
+        previous_handled=handled;previous_sends=sends;
+        modem_sms_poll(handle);assert(handled==previous_handled+1 && sends==previous_sends+1 && deleted);
+    }
+    assert(!strstr(logs,"claim_0123456789abcdef") && strstr(logs,"text=<redacted>"));
+    // ESP32 brownout leaves the modem powered but unresponsive.
+    unsigned previous_pulses=power_pulses;modem_hung=true;
+    assert(modem_start()==ESP_OK && power_pulses==previous_pulses+2 && !modem_off);
     assert(modem_power_off());modem_state(&sim,&sms,&registered);assert(!sim && !sms && !registered);
     puts("PASS: fragmented UART, diagnostics, staged recovery, SMS retention, GNSS, modem clock, LTE and GSM data policy");
 }

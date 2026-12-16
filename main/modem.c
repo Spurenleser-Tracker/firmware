@@ -1,3 +1,9 @@
+#include "board.h"
+#ifdef TRACKER_TCALL
+#include "a7670_fix.h"
+static bool gnss_ready,have_fix;
+#endif
+#include "status_led.h"
 #include "modem.h"
 #include "cellular.h"
 #include "runtime.h"
@@ -47,7 +53,7 @@ static bool sms_public_text(const char *text)
 
 static bool sms_known_command(const char *text)
 {
-    const char *names[]={"STATUS","LOC","HELP","AUTH","LOGOUT","OWNER","PIN","SET","BT","PHONE","GET","UPLOAD"};
+    const char *names[]={"STATUS","LOC","HELP","AUTH","LOGOUT","OWNER","PIN","SET","BT","PHONE","GET","UPLOAD","IDENTIFY"};
     while(isspace((unsigned char)*text))text++;
     size_t n=strcspn(text," \t\r\n");
     for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)if(strlen(names[i])==n && !strncasecmp(names[i],text,n))return true;
@@ -57,6 +63,15 @@ static bool sms_known_command(const char *text)
 static void received_line(void)
 {
     line[line_used] = 0;
+#ifdef TRACKER_TCALL
+    if(!strncmp(line,"+CGNSSPWR: READY",16)) {gnss_ready=true;return;}
+    if(!strncmp(line,"+CGNSSINFO:",11) || !strncmp(line,"+CGNSSPWR:",10) ||
+       !strncmp(line,"+CVAUXS:",8) || !strncmp(line,"+CGNSSMODE:",11) ||
+       !strncmp(line,"A7670E",6) || !strncmp(line,"+CGMM:",6)) {
+        snprintf(response,sizeof(response),"%s",line);
+        return;
+    }
+#endif
     if (!strcmp(line,"NORMAL POWER DOWN")) {powered_down=true;transaction_result=1;}
     else if (!strcmp(line, "OK") || !strncmp(line,"CONNECT",7)) transaction_result = 1;
     else if (!strcmp(line,"NO CARRIER")) transaction_result = -1;
@@ -85,7 +100,7 @@ static void received_line(void)
     else if (waiting_pdu && line_used && strspn(line,"0123456789ABCDEFabcdef")==line_used) {
         if(line_used<sizeof(pdu)) strcpy(pdu,line);
         waiting_pdu=false;
-    } else if (!strncmp(line,"+CNUM:",6) || !strncmp(line,"+CGNSINF:",9) || !strncmp(line,"+CPIN:",6) || !strncmp(line,"+CREG:",6) || !strncmp(line,"+CGREG:",7) || !strncmp(line,"+CEREG:",7) || !strncmp(line,"+CNMP:",6) || !strncmp(line,"+CMNB:",6) || !strncmp(line,"+CPSI:",6) || !strncmp(line,"+CCLK:",6) || !strncmp(line,"+CMGS:",6) || !strncmp(line,"+CPMS:",6) || !strncmp(line,"+CSQ:",5)) {
+    } else if (!strncmp(line,"+CNUM:",6) || !strncmp(line,"+CGNSINF:",9) || !strncmp(line,"+CGNSMOD:",9) || !strncmp(line,"+CPIN:",6) || !strncmp(line,"+CREG:",6) || !strncmp(line,"+CGREG:",7) || !strncmp(line,"+CEREG:",7) || !strncmp(line,"+CNMP:",6) || !strncmp(line,"+CMNB:",6) || !strncmp(line,"+CPSI:",6) || !strncmp(line,"+CCLK:",6) || !strncmp(line,"+CMGS:",6) || !strncmp(line,"+CPMS:",6) || !strncmp(line,"+CSQ:",5)) {
         if(strlen(response)+line_used+2<sizeof(response)) {strcat(response,line);strcat(response,"\n");}
     } else if (!strcmp(line,"SMS Ready") || !strcmp(line,"RDY")) ready_sms=false;
 }
@@ -164,7 +179,7 @@ static int packet_registration(bool log_state)
     if(!strcmp(technology,"GSM")) {
         serving_gsm=true;return registration("AT+CGREG?","+CGREG:");
     }
-    if(!strcmp(technology,"LTE CAT-M1") || !strcmp(technology,"LTE NB-IOT")) {
+    if(!strcmp(technology,"LTE") || !strcmp(technology,"LTE CAT-M1") || !strcmp(technology,"LTE NB-IOT")) {
         serving_lte=true;return registration("AT+CEREG?","+CEREG:");
     }
     return -1;
@@ -235,6 +250,12 @@ static bool sms_send(const char *phone,const char *text,bool public_text)
     return true;
 }
 
+static void set_network(bool registered)
+{
+    network=registered;
+    status_led_set(STATUS_LED_NETWORK,registered);
+}
+
 void modem_state(bool *sim,bool *sms,bool *registered)
 {
     *sim=ready_sim;*sms=ready_sms;*registered=network;
@@ -256,14 +277,14 @@ void modem_sms_poll(sms_command_fn handler)
         delete_pending=-1;
     }
     ready_sim=at("AT+CPIN?") && strstr(response,"+CPIN: READY");
-    network=false;
     uint64_t state_now=esp_timer_get_time()/1000000;
     bool log_state=state_now>=next_state_log;
     if(log_state) {
         next_state_log=state_now+30;
         ESP_LOGI("modem","SIM ready=%u CPIN=%s",ready_sim,response[0]?response:"unavailable");
     }
-    if(!ready_sim) {ready_sms=false;runtime_sim_number("");return;}
+    status_led_set(STATUS_LED_MODEM_ERROR,!ready_sim);
+    if(!ready_sim) {set_network(false);ready_sms=false;runtime_sim_number("");return;}
     if(log_state) {
         char number[17]="";
         if(at("AT+CNUM")) {
@@ -277,7 +298,7 @@ void modem_sms_poll(sms_command_fn handler)
     }
     int cs=registration("AT+CREG?","+CREG:");
     int packet=packet_registration(log_state);
-    network=registered_status(packet);
+    set_network(registered_status(packet));
     if(gsm_return_since && serving_gsm && registered_status(cs)) {
         ESP_LOGI("timing","stage=gsm_registration_observed ms=%llu poll_limited=1",
             (unsigned long long)((esp_timer_get_time()-gsm_return_since)/1000));
@@ -301,9 +322,17 @@ void modem_sms_poll(sms_command_fn handler)
         }
     }
     sms_count=0;
+#ifdef TRACKER_TCALL
+    if(!at_timeout("AT+CMGL=4",25000)) return;
+#else
     if(!at_timeout("AT+CMGL=4,1",25000)) return;
+#endif
     for(unsigned i=0;i<sms_count;i++) {
+#ifdef TRACKER_TCALL
+        snprintf(cmd,sizeof(cmd),"AT+CMGR=%d",sms_indices[i]);
+#else
         snprintf(cmd,sizeof(cmd),"AT+CMGR=%d,1",sms_indices[i]);
+#endif
         if(!at(cmd)) continue;
         char phone[17],text[161],reply[512];
         bool decoded=sms_decode(pdu,phone,text);
@@ -338,7 +367,11 @@ void modem_sms_poll(sms_command_fn handler)
 
 static bool probe_modem(void)
 {
+#ifdef TRACKER_TCALL
+    const int rates[]={MODEM_BAUD};
+#else
     const int rates[]={9600,115200,57600,38400,19200};
+#endif
     // Only startup probes may abandon stale AT state and try another UART rate.
     for(unsigned i=0;i<sizeof(rates)/sizeof(rates[0]);i++) {
         if(uart_set_baudrate(UART_NUM_1,rates[i])!=ESP_OK) continue;
@@ -358,36 +391,69 @@ static bool probe_modem(void)
     return false;
 }
 
+#ifdef TRACKER_TCALL
+static bool start_a7670_gnss(void)
+{
+    if(!at("AT+CVAUXS?"))return false;
+    if(strstr(response,"+CVAUXS: 0") && !at("AT+CVAUXS=1"))return false;
+    if(!at("AT+CGNSSPWR?"))return false;
+    if(!strstr(response,"+CGNSSPWR: 1")) {
+        gnss_ready=false;
+        if(!at_timeout("AT+CGNSSPWR=1,1",5000) && !at_timeout("AT+CGNSSPWR=1",5000))return false;
+        int64_t deadline=esp_timer_get_time()+30000000;
+        while(!gnss_ready && esp_timer_get_time()<deadline)receive(100);
+        if(!gnss_ready)ESP_LOGW("gnss","READY timeout, checking receiver");
+    }
+    if(!set_network_mode("AT+CGNSSMODE?","+CGNSSMODE:",3,"AT+CGNSSMODE=3"))return false;
+    ESP_LOGI("gnss","A7670E GNSS active, mode 3");
+    return true;
+}
+#endif
+
 esp_err_t modem_start(void)
 {
-    uart_config_t config = {.baud_rate = 9600, .data_bits = UART_DATA_8_BITS,
+    uart_config_t config = {.baud_rate = MODEM_BAUD, .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE, .stop_bits = UART_STOP_BITS_1,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
     esp_err_t err = uart_is_driver_installed(UART_NUM_1) ? ESP_OK : uart_driver_install(UART_NUM_1, 4096, 0, 0, NULL, 0);
     if (err != ESP_OK) return err;
     if ((err = uart_param_config(UART_NUM_1, &config)) != ESP_OK) return err;
-    if ((err = uart_set_pin(UART_NUM_1, 27, 26, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE)) != ESP_OK) return err;
-    gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
+    if ((err = uart_set_pin(UART_NUM_1, MODEM_TX, MODEM_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE)) != ESP_OK) return err;
+    gpio_set_direction(MODEM_DTR, GPIO_MODE_OUTPUT);
     // The modem can remain in PPP after an ESP32 reset; AT&D2 makes DTR terminate it.
-    gpio_set_level(GPIO_NUM_25, 1);
+    gpio_set_level(MODEM_DTR, 1);
     vTaskDelay(pdMS_TO_TICKS(1100));
-    gpio_set_level(GPIO_NUM_25, 0);
+    gpio_set_level(MODEM_DTR, 0);
     vTaskDelay(pdMS_TO_TICKS(300));
-    if (!probe_modem()) {
-        ESP_LOGI("modem","No AT response; applying PWRKEY pulse");
+    // PWRKEY toggles power. A modem left hung by an ESP32 brownout is still on, so the first
+    // pulse switches it off and only the second boots it again.
+    bool responsive=probe_modem();
+    for (unsigned pulse = 1; !responsive && pulse <= 2; pulse++) {
+        ESP_LOGI("modem","No AT response; applying PWRKEY pulse %u",pulse);
         gpio_set_level(GPIO_NUM_4, 0);
         gpio_set_direction(GPIO_NUM_4, GPIO_MODE_OUTPUT);
         gpio_set_level(GPIO_NUM_4, 1);
         vTaskDelay(pdMS_TO_TICKS(1200));
         gpio_set_level(GPIO_NUM_4, 0);
         vTaskDelay(pdMS_TO_TICKS(6000));
-        if (!probe_modem()) return ESP_ERR_TIMEOUT;
+        responsive=probe_modem();
     }
+    if (!responsive) return ESP_ERR_TIMEOUT;
     if (!at("ATE0")) return ESP_FAIL;
+#ifdef TRACKER_TCALL
+    if(!at("AT+CGMM") || !strstr(response,"A7670E"))return ESP_FAIL;
+#else
     at("AT+CLTS=1");
+#endif
     tracker_config_t settings=runtime_config();
     if(settings.apn[0] && !configure_apn(&settings))
         ESP_LOGW("modem","Initial APN setup failed; SMS and GNSS remain available");
+#ifdef TRACKER_TCALL
+    if(!set_network_mode("AT+CNMP?","+CNMP:",2,"AT+CNMP=2"))return ESP_FAIL;
+    ESP_LOGI("modem","Automatic LTE/GSM for SMS and data");
+    gnss_enabled=start_a7670_gnss();
+    if(!gnss_enabled)ESP_LOGW("gnss","GNSS startup failed");
+#else
     if(!set_network_mode("AT+CMNB?","+CMNB:",3,"AT+CMNB=3")
             || !set_network_mode("AT+CNMP?","+CNMP:",13,"AT+CNMP=13"))return ESP_FAIL;
     ESP_LOGI("modem","Network policy: GSM for SMS; LTE-M/NB-IoT preferred for data with GSM fallback");
@@ -395,20 +461,31 @@ esp_err_t modem_start(void)
     if(at("AT+IPR=115200"))uart_set_baudrate(UART_NUM_1,115200);
 #endif
     at("AT+CGPIO=0,48,1,1");
+    // GPS, GLONASS, BeiDou and Galileo; firmware that rejects it keeps its own default.
+    if(!at("AT+CGNSMOD=1,1,1,1"))ESP_LOGW("modem","GNSS constellation selection rejected");
+    if(at("AT+CGNSMOD?"))ESP_LOGI("modem","GNSS mode %s",response);
     gnss_enabled=at("AT+CGNSPWR=1");
+#endif
     return ESP_OK;
 }
 
 bool modem_power_off(void)
 {
     powered_down=false;
+#ifdef TRACKER_TCALL
+    if(gnss_enabled && (!have_fix || !at_timeout("AT+CGNSSPWR=0,1",10000)))at("AT+CGNSSPWR=0");
+    gnss_enabled=have_fix=false;
+    powered_down=at_timeout("AT+CPOF",15000);
+    vTaskDelay(pdMS_TO_TICKS(5000));
+#else
     at("AT+CGNSPWR=0");
     gnss_enabled=false;
     at("AT+CGPIO=0,48,1,0");
     at_timeout("AT+CPOWD=1",15000);
     int64_t deadline=esp_timer_get_time()+5000000;
     while(!powered_down && esp_timer_get_time()<deadline)receive(50);
-    ready_sim=false;ready_sms=false;network=false;
+#endif
+    ready_sim=false;ready_sms=false;set_network(false);
     return powered_down;
 }
 
@@ -426,7 +503,11 @@ bool modem_recover(unsigned stage)
         if(!probe_modem() || !at("ATE0") || !at_timeout("AT+CGATT=0",30000)
                 || !at_timeout("AT+COPS=0",30000)) return false;
         if(!gnss_enabled) {
+#ifdef TRACKER_TCALL
+            if(!start_a7670_gnss())return false;
+#else
             if(!at("AT+CGNSPWR=1")) return false;
+#endif
             gnss_enabled=true;
         }
         return true;
@@ -438,6 +519,7 @@ bool modem_recover(unsigned stage)
     return false;
 }
 
+#ifndef TRACKER_TCALL
 static bool decimal(const char *text, double *out)
 {
     if (!*text) return false;
@@ -446,6 +528,7 @@ static bool decimal(const char *text, double *out)
     return !*end && isfinite(*out);
 }
 
+#endif
 bool modem_read_time(time_t *utc)
 {
     if(!ready_sim || !at("AT+CCLK?"))return false;
@@ -473,6 +556,19 @@ bool modem_read_time(time_t *utc)
 
 bool modem_read_fix(tracker_fix_t *fix)
 {
+#ifdef TRACKER_TCALL
+    static int64_t retry_at;
+    if(!gnss_enabled) {
+        if(esp_timer_get_time()<retry_at)return false;
+        retry_at=esp_timer_get_time()+60000000;
+        gnss_enabled=start_a7670_gnss();
+        if(!gnss_enabled)return false;
+    }
+    if(!at("AT+CGNSSINFO")) {gnss_enabled=false;return false;}
+    if(!a7670_fix(response,fix))return false;
+    have_fix=true;
+    return true;
+#else
     if (!at("AT+CGNSINF")) return false;
     char *line = strstr(response, "+CGNSINF:");
     if (!line) return false;
@@ -482,18 +578,21 @@ bool modem_read_fix(tracker_fix_t *fix)
     size_t length = strlen(fields[2]);
     if (length != 18 || fields[2][14] != '.') return false;
     for (size_t i = 0; i < length; ++i) if (i != 14 && !isdigit((unsigned char)fields[2][i])) return false;
-    tracker_fix_t next = {.hdop=-1};
+    tracker_fix_t next = {.hdop=-1, .course=-1};
     if (!decimal(fields[3], &next.latitude) || !decimal(fields[4], &next.longitude) ||
         !decimal(fields[6], &next.speed_kmh) || fabs(next.latitude) > 90 || fabs(next.longitude) > 180 || next.speed_kmh < 0) return false;
     if(count>10 && fields[10][0] && (!decimal(fields[10],&next.hdop) || next.hdop<0 || next.hdop>99.9))return false;
+    if(count>7 && fields[7][0] && (!decimal(fields[7],&next.course) || next.course<0 || next.course>=360))next.course=-1;
     strcpy(next.utc, fields[2]);
     *fix = next;
     return true;
+#endif
 }
 
+#ifndef TRACKER_TCALL
 static bool restore_sms_network(void)
 {
-    network=false;
+    set_network(false);
     int64_t started=esp_timer_get_time();
     bool restored=set_network_mode("AT+CNMP?","+CNMP:",13,"AT+CNMP=13");
     ESP_LOGI("timing","stage=gsm_select ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),restored);
@@ -505,6 +604,7 @@ static bool restore_sms_network(void)
     return true;
 }
 
+#endif
 static bool wait_data_registration(bool lte,bool roaming,unsigned timeout_ms)
 {
     int64_t started=esp_timer_get_time();
@@ -512,12 +612,15 @@ static bool wait_data_registration(bool lte,bool roaming,unsigned timeout_ms)
     int status=-1;bool allowed=false;
     do {
         status=packet_registration(false);
+#ifdef TRACKER_TCALL
+        lte=serving_lte;
+#endif
         if((lte?serving_lte:serving_gsm) && registered_status(status)) {
-            network=true;allowed=status==1 || roaming;break;
+            set_network(true);allowed=status==1 || roaming;break;
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     } while((uint64_t)esp_timer_get_time()<deadline);
-    if(!allowed)network=false;
+    if(!allowed)set_network(false);
     ESP_LOGI("timing","stage=%s_registration ms=%llu status=%d allowed=%u",lte?"lte":"gsm",
         (unsigned long long)((esp_timer_get_time()-started)/1000),status,allowed);
     return allowed;
@@ -529,8 +632,13 @@ bool modem_data_begin(const tracker_config_t *config,bool prefer_lte)
     bool configured=ready_sim && configure_apn(config);
     ESP_LOGI("timing","stage=apn ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),configured);
     if(!configured)return false;
+#ifdef TRACKER_TCALL
+    bool allowed=wait_data_registration(prefer_lte,config->roaming,45000);
+    bool using_lte=serving_lte;
+#else
     bool allowed=false;
     if(prefer_lte) {
+        set_network(false);
         ESP_LOGI("cellular","Selecting LTE for data; SMS polling pauses during exchange");
         started=esp_timer_get_time();
         bool selected=set_network_mode("AT+CNMP?","+CNMP:",38,"AT+CNMP=38");
@@ -542,10 +650,16 @@ bool modem_data_begin(const tracker_config_t *config,bool prefer_lte)
         if(prefer_lte)ESP_LOGI("cellular","LTE unavailable or roaming disallowed; trying GSM data");
         allowed=restore_sms_network() && wait_data_registration(false,config->roaming,30000);
     }
+#endif
     started=esp_timer_get_time();
     bool attached=allowed && at("AT&D2") && at_timeout("AT+CGATT=1",30000);
     ESP_LOGI("timing","stage=packet_attach ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),attached);
-    if(!attached) {restore_sms_network();return false;}
+    if(!attached) {
+#ifndef TRACKER_TCALL
+        restore_sms_network();
+#endif
+        return false;
+    }
     ESP_LOGI("cellular","Dialing mobile data over %s",using_lte?"LTE":"GSM");
     started=esp_timer_get_time();
     bool connected=at_timeout("ATD*99***1#",30000);
@@ -557,7 +671,7 @@ bool modem_data_begin(const tracker_config_t *config,bool prefer_lte)
 void modem_data_end(void)
 {
     int64_t started=esp_timer_get_time();
-    gpio_set_level(GPIO_NUM_25,1);vTaskDelay(pdMS_TO_TICKS(1100));gpio_set_level(GPIO_NUM_25,0);
+    gpio_set_level(MODEM_DTR,1);vTaskDelay(pdMS_TO_TICKS(1100));gpio_set_level(MODEM_DTR,0);
     vTaskDelay(pdMS_TO_TICKS(300));
     line_used=0;line_overflow=false;transaction_result=0;awaiting_terminal=false;
     if(!at("AT")) {
@@ -567,7 +681,9 @@ void modem_data_end(void)
     }
     ESP_LOGI("timing","stage=modem_hangup ms=%llu",(unsigned long long)((esp_timer_get_time()-started)/1000));
     ESP_LOGI("cellular","Returned to modem commands");
+#ifndef TRACKER_TCALL
     restore_sms_network();
+#endif
 }
 
 void modem_save_sleep(modem_sleep_state_t *state,unsigned sleep_seconds)
