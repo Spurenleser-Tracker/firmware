@@ -40,6 +40,16 @@ void tracker_defaults(tracker_config_t *c)
     c->record_seconds = 10;
     c->send_seconds = 60;
     c->bluetooth = 1;
+    c->roaming = 1;
+    c->timing = (power_timing_t)POWER_TIMING_DEFAULTS;
+}
+
+void tracker_config_upgrade(const tracker_config_v3_t *old, tracker_config_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    memcpy(c, old, sizeof(*old));
+    c->version = TRACKER_VERSION;
+    c->timing = (power_timing_t)POWER_TIMING_DEFAULTS;
 }
 
 bool tracker_config_valid(const tracker_config_t *c)
@@ -48,7 +58,8 @@ bool tracker_config_valid(const tracker_config_t *c)
         c->record_seconds < 1 || c->record_seconds > 86400 ||
         c->send_seconds < 1 || c->send_seconds > 86400 ||
         !memchr(c->apn_user, 0, sizeof(c->apn_user)) || !memchr(c->apn_pass, 0, sizeof(c->apn_pass)) ||
-        !memchr(c->apn, 0, sizeof(c->apn)) || !memchr(c->server, 0, sizeof(c->server))) return false;
+        !memchr(c->apn, 0, sizeof(c->apn)) || !memchr(c->server, 0, sizeof(c->server)) ||
+        !power_timing_valid(&c->timing)) return false;
     if (c->server[0] && strncmp(c->server, "https://", 8)) return false;
     for (size_t i = 0; i < TRACKER_PHONES; ++i) {
         if (!memchr(c->phones[i], 0, TRACKER_PHONE_SIZE)) return false;
@@ -110,7 +121,8 @@ static void set_error(tracker_origin_t o,char *reply,size_t cap,const char *code
 static void set_batch(tracker_t *t,tracker_origin_t o,char **args,unsigned n,char *reply,size_t cap)
 {
     static const char *names[]={"OWNER","PIN","BT","BLE_KEY","RECORD_INTERVAL","SEND_INTERVAL",
-        "APN","APN_USER","APN_PASS","SERVER","ROAMING","PHONE2","PHONE3","PHONE4","PHONE5"};
+        "APN","APN_USER","APN_PASS","SERVER","ROAMING","PHONE2","PHONE3","PHONE4","PHONE5",
+        "EXT_RECORD","EXT_MOVING_RECORD","EXT_SEND","BAT_RECORD","BAT_SEND_EVERY","LOW_RECORD","LOW_SEND_EVERY","LOW_BATTERY"};
     if(n<3 || !(n&1)) {set_error(o,reply,cap,"PAIRS_REQUIRED","SET параметр значение");return;}
     tracker_config_t next=t->config;
     bool setup=!next.phones[0][0];
@@ -147,12 +159,24 @@ static void set_batch(tracker_t *t,tracker_origin_t o,char **args,unsigned n,cha
             valid=strlen(value)<sizeof(next.server) && strlen(value)>8 && !strncmp(value,"https://",8);
             if(valid) strcpy(next.server,value);
             break;
-        default:
+        case 11: case 12: case 13: case 14:
             valid=!strcmp(value,"-") || phone_valid(value);
             if(valid) strcpy(next.phones[field-10],!strcmp(value,"-")?"":value);
             break;
+        default: {
+            uint32_t *timing[]={&next.timing.ext_record,&next.timing.ext_moving_record,&next.timing.ext_send,
+                &next.timing.bat_record,&next.timing.bat_send_every,&next.timing.low_record,
+                &next.timing.low_send_every,&next.timing.low_battery};
+            valid=number(value,timing[field-15]);
+            break;
+        }
         }
         if(!valid) {set_error(o,reply,cap,"INVALID_VALUE",names[field]);return;}
+    }
+    if(!power_timing_valid(&next.timing)) {
+        for(unsigned field=15;field<sizeof(names)/sizeof(names[0]);field++) if(seen&(1U<<field)) {
+            set_error(o,reply,cap,"INVALID_VALUE",names[field]);return;
+        }
     }
     if(setup && (seen&3) && (seen&3)!=3) {
         set_error(o,reply,cap,"OWNER_AND_PIN_REQUIRED","OWNER + PIN");return;
@@ -308,6 +332,15 @@ void tracker_command(tracker_t *t, tracker_origin_t o, uint64_t now,
                  !!t->config.phones[0][0], !!t->config.phones[0][0]);
         if(t->automatic_power)snprintf(reply+strlen(reply),cap>strlen(reply)?cap-strlen(reply):0,
             " power=auto battery_mv=%d battery_percent=%d cycle=%u external_power=%u",t->battery_mv,t->battery_percent,t->cycle_seconds,t->external_power);
+        return;
+    }
+    if (!strcasecmp(args[0], "GET") && n == 2 && !strcasecmp(args[1], "TIMING")) {
+        const power_timing_t *g = &t->config.timing;
+        snprintf(reply, cap, "OK ext_record=%lu ext_moving_record=%lu ext_send=%lu bat_record=%lu bat_send_every=%lu "
+                 "low_record=%lu low_send_every=%lu low_battery=%lu",
+                 (unsigned long)g->ext_record, (unsigned long)g->ext_moving_record, (unsigned long)g->ext_send,
+                 (unsigned long)g->bat_record, (unsigned long)g->bat_send_every, (unsigned long)g->low_record,
+                 (unsigned long)g->low_send_every, (unsigned long)g->low_battery);
         return;
     }
     if (!admin) { snprintf(reply, cap, "ERR FORBIDDEN"); return; }

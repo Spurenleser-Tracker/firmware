@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "esp_err.h"
-typedef struct { char utc[24]; double latitude; double longitude; double speed_kmh; double hdop; } tracker_fix_t;
+typedef struct { char utc[24]; double latitude; double longitude; double speed_kmh; double hdop; double course; } tracker_fix_t;
 typedef void (*sms_command_fn)(const char *phone, const char *command, char *reply, unsigned capacity);
 esp_err_t modem_start(void);
 bool modem_power_off(void);

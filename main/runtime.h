@@ -10,6 +10,7 @@ void runtime_power(bool *external_power,int *battery_percent);
 void runtime_battery(int mv,int percent,unsigned seconds,unsigned send_seconds,bool external_power);
 tracker_config_t runtime_config(void);
 bool runtime_settings_report_poll(void);
+void runtime_usb(const char *request,char *reply,unsigned capacity);
 void runtime_sms(const char *phone,const char *command,char *reply,unsigned capacity);
 void runtime_ble(uint32_t session,const char *command,char *reply,unsigned capacity);
 void runtime_fix(const tracker_fix_t *fix);

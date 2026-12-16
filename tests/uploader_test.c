@@ -1,4 +1,9 @@
+#include "status_led.h"
+static unsigned led_acknowledgements;
+void status_led_acknowledged(void) {led_acknowledgements++;}
 #include "cellular.h"
+#include "cloud.h"
+#include "esp_mac.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_timer.h"
@@ -12,6 +17,13 @@
 #include <string.h>
 #include <time.h>
 
+static bool automatic_cloud,claimed_cloud,confirmed_cloud;
+bool cloud_token(char *out,unsigned capacity) {assert(capacity>=128);strcpy(out,"token");return true;}
+bool cloud_automatic(void) {return automatic_cloud;}
+bool cloud_claimed(void) {return claimed_cloud;}
+const char *cloud_claim_code(void) {return "claim_0123456789abcdef0123456789abcdef";}
+bool cloud_confirm(bool claimed) {confirmed_cloud=true;claimed_cloud=claimed;return true;}
+esp_err_t esp_read_mac(uint8_t *mac,int type) {(void)type;memset(mac,0x12,6);return ESP_OK;}
 #define COUNT(array) (sizeof(array)/sizeof((array)[0]))
 #define SERVER "https://tracker.example"
 #define POLL "/v1/device/commands/next"
@@ -51,6 +63,7 @@ static size_t saved_command_size;
 static void reset(const request_t *script,size_t count,unsigned events)
 {
     assert(!connected && !http.initialized);
+    automatic_cloud=claimed_cloud=confirmed_cloud=false;
     requests=script;
     request_count=count;
     request_index=0;
@@ -58,7 +71,7 @@ static void reset(const request_t *script,size_t count,unsigned events)
     ota_ok[0]=ota_ok[1]=true;
     persist_ok=true;
     connections=disconnects=ota_checks=removed=ack_attempts=0;
-    queued=events;
+    queued=events;led_acknowledgements=0;
     command_executions=0;
     saved_command_size=0;
 }
@@ -70,6 +83,7 @@ static void check(upload_result_t report,upload_result_kind_t kind,int status,un
     assert(request_index==request_count);
     assert(connections==expected_connections && disconnects==expected_disconnects);
     assert(ota_checks==expected_ota && removed==acknowledged);
+    assert(led_acknowledgements==acknowledged);
     assert(!connected && !http.initialized);
 }
 
@@ -323,17 +337,16 @@ static void telemetry_rejected(esp_err_t result,int status,const char *response,
     assert(ack_attempts==(persist?0:1));
 }
 
-static void ota_fallback_preserves_acknowledgements(void)
+static void ota_failure_preserves_acknowledgements(void)
 {
     const request_t script[]={
         {1,POLL,NULL,ESP_OK,204,NULL},
         {1,TELEMETRY,BODY_1,ESP_OK,200,ACK_1},
         {1,TELEMETRY,BODY_2,ESP_OK,200,ACK_2},
-        {2,POLL,NULL,ESP_OK,204,NULL},
     };
     reset(script,COUNT(script),2);
     ota_ok[0]=false;
-    check(uploader_run(&config),UPLOAD_SUCCESS,0,2,2,2,2);
+    check(uploader_run(&config),UPLOAD_SUCCESS,200,2,1,1,1);
     assert(ack_attempts==2);
 }
 
@@ -353,6 +366,22 @@ static void both_attempts_fail(void)
 
 int main(void)
 {
+    const request_t registration[]={{1,"/v1/device/register","{\"device_id\":\"121212121212\",\"claim_code\":\"claim_0123456789abcdef0123456789abcdef\"}",ESP_OK,200,"{\"device_id\":\"121212121212\",\"claimed\":false}"}};
+    reset(registration,COUNT(registration),1);automatic_cloud=true;
+    check(uploader_run(&config),UPLOAD_SUCCESS,200,0,1,1,0);assert(confirmed_cloud && !claimed_cloud && !removed);
+    const request_t conflict[]={{1,"/v1/device/register",registration[0].body,ESP_OK,409,"{}"}};
+    reset(conflict,COUNT(conflict),1);automatic_cloud=true;
+    check(uploader_run(&config),UPLOAD_HTTP_FAILED,409,0,1,1,0);assert(!confirmed_cloud);
+    const request_t malformed[]={{1,"/v1/device/register",registration[0].body,ESP_OK,200,"{\"claimed\":true}"}};
+    reset(malformed,COUNT(malformed),1);automatic_cloud=true;
+    check(uploader_run(&config),UPLOAD_HTTP_FAILED,200,0,1,1,0);assert(!confirmed_cloud);
+    const request_t linked[]={
+        {1,"/v1/device/register",registration[0].body,ESP_OK,200,"{\"device_id\":\"121212121212\",\"claimed\":true}"},
+        {1,POLL,NULL,ESP_OK,204,NULL},
+        {1,TELEMETRY,BODY_1,ESP_OK,200,ACK_1}
+    };
+    reset(linked,COUNT(linked),1);automatic_cloud=true;
+    check(uploader_run(&config),UPLOAD_SUCCESS,200,1,1,1,1);assert(confirmed_cloud && claimed_cloud);
     connect_fallback();
     commands_fallback();
     command_result_retries_without_reexecuting();
@@ -366,7 +395,7 @@ int main(void)
     memset(oversized,'x',sizeof(oversized)-1);
     oversized[sizeof(oversized)-1]='\0';
     telemetry_rejected(ESP_OK,200,oversized,true,UPLOAD_HTTP_FAILED,0);
-    ota_fallback_preserves_acknowledgements();
+    ota_failure_preserves_acknowledgements();
     both_attempts_fail();
     puts("uploader tests passed");
 }

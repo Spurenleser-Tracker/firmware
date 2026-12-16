@@ -1,3 +1,4 @@
+#include "status_led.h"
 #include "storage.h"
 #include "flash_ring.h"
 #include "esp_partition.h"
@@ -38,6 +39,7 @@ static uint64_t sequence;
 static uint32_t boot_id[4];
 static char device_id[13];
 
+#ifndef TRACKER_TCALL
 static esp_err_t mount_sd(void)
 {
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
@@ -61,6 +63,7 @@ static esp_err_t mount_sd(void)
     return journal ? ESP_OK : ESP_FAIL;
 }
 
+#endif
 esp_err_t journal_mount(void)
 {
     esp_fill_random(boot_id, sizeof(boot_id));
@@ -68,13 +71,15 @@ esp_err_t journal_mount(void)
     esp_err_t err = esp_read_mac(mac, ESP_MAC_WIFI_STA);
     if (err != ESP_OK) return err;
     snprintf(device_id, sizeof(device_id), "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+#ifndef TRACKER_TCALL
     esp_err_t sd_error=mount_sd();
     if(sd_error==ESP_OK) return ESP_OK;
     ESP_LOGW("storage","SD unavailable (%s)",esp_err_to_name(sd_error));
+#endif
     return use_flash() ? ESP_OK : ESP_FAIL;
 }
 
-bool journal_append(const char *source, const char *type, const char *utc, const char *data_json)
+static bool append_record(const char *source, const char *type, const char *utc, const char *data_json)
 {
     char record[RING_PAYLOAD_SIZE+1];
     int n = snprintf(record,sizeof(record),
@@ -91,6 +96,13 @@ bool journal_append(const char *source, const char *type, const char *utc, const
     return use_flash() && flash_ring_append(&ring,record,n);
 }
 
+
+bool journal_append(const char *source, const char *type, const char *utc, const char *data_json)
+{
+    bool ok=append_record(source,type,utc,data_json);
+    status_led_set(STATUS_LED_STORAGE_ERROR,!ok);
+    return ok;
+}
 
 void journal_close(void)
 {

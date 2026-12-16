@@ -37,6 +37,17 @@ static void provision(tracker_t *t)
     sms(t, owner, 1, "OWNER SET +12025550123 PIN 87654321");
     assert(strstr(reply, "OK SAVED"));
 }
+static void timing_test(void)
+{
+    tracker_t t=fresh();saves=0;
+    sms(&t,owner,1,"SET PIN 24681357 OWNER +12025550123");
+    sms(&t,owner,2,"GET TIMING");
+    assert(!strcmp(reply,"OK ext_record=30 ext_moving_record=10 ext_send=600 bat_record=300 bat_send_every=4 low_record=900 low_send_every=4 low_battery=50"));
+    sms(&t,owner,3,"SET EXT_RECORD 30 EXT_MOVING_RECORD 5 EXT_SEND 120 BAT_RECORD 60 BAT_SEND_EVERY 2 LOW_RECORD 300 LOW_SEND_EVERY 1 LOW_BATTERY 40");
+    assert(saves==2 && t.config.timing.ext_moving_record==5 && t.config.timing.low_battery==40 && t.config.timing.bat_send_every==2);
+    sms(&t,owner,4,"GET TIMING");assert(strstr(reply,"bat_record=60") && strstr(reply,"low_battery=40"));
+}
+
 static void batch_test(void)
 {
     tracker_t t=fresh();saves=0;
@@ -49,6 +60,9 @@ static void batch_test(void)
         "SET RECORD_INTERVAL 30 WHAT 1",
         "SET RECORD_INTERVAL 30 record_interval 40",
         "SET RECORD_INTERVAL 30 BT",
+        "SET EXT_SEND 29",
+        "SET BAT_SEND_EVERY 97",
+        "SET LOW_BATTERY 0",
         "SET PHONE2 +12025550123",
         "SET PHONE2 +12025550124 PHONE3 +12025550124",
         "SET"
@@ -162,6 +176,13 @@ int main(void)
     tracker_config_t corrupt = rebooted.config;
     memset(corrupt.phones[0], '1', sizeof(corrupt.phones[0]));
     assert(!tracker_config_valid(&corrupt));
+    tracker_t defaults=fresh();
+    assert(defaults.config.roaming==1);
+    sms(&defaults,owner,1,"SET ROAMING OFF");
+    assert(defaults.config.roaming==0 && persisted.roaming==0 && tracker_config_valid(&persisted));
+    tracker_t restored={.config=persisted,.save=save_config,.hash=hash_pin};
+    assert(restored.config.roaming==0);
     batch_test();
+    timing_test();
     puts("PASS: commissioning, persistence failure, guest expiry/blocking/reboot, roles, PIN revocation, strict validation");
 }

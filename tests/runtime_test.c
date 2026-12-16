@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "cloud.h"
 #include "storage.h"
 #include "nvs.h"
 #include <assert.h>
@@ -7,6 +8,13 @@
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 
+static bool automatic_cloud,registered_cloud,claimed_cloud;
+esp_err_t cloud_init(void) {return ESP_OK;}
+bool cloud_key(uint8_t out[32]) {memset(out,0xcd,32);return true;}
+bool cloud_automatic(void) {return automatic_cloud;}
+bool cloud_registered(void) {return registered_cloud;}
+bool cloud_claimed(void) {return claimed_cloud;}
+const char *cloud_claim_code(void) {return "claim_0123456789abcdef0123456789abcdef";}
 static tracker_config_t saved;
 static unsigned char report_state[4096],pending_report_state[4096];
 static size_t report_state_size,pending_report_state_size;
@@ -22,6 +30,7 @@ esp_err_t nvs_get_blob(nvs_handle_t handle,const char *name,void *out,size_t *si
     (void)handle;
     if(!strcmp(name,"claim_key")){assert(*size==32);memset(out,0xcd,32);return ESP_OK;}
     if(strcmp(name,"state") || !report_state_size)return ESP_ERR_NVS_NOT_FOUND;
+    if(!out){*size=report_state_size;return ESP_OK;}
     if(*size<report_state_size){*size=report_state_size;return ESP_ERR_INVALID_ARG;}
     memcpy(out,report_state,report_state_size);*size=report_state_size;return ESP_OK;
 }
@@ -95,8 +104,12 @@ int main(void)
     assert(!runtime_settings_report_poll() && report_events>0);
     char snapshot[SETTINGS_REPORT_MAX_BYTES+1];check_report_snapshot(0,0,snapshot);
     char reply[512],wire[512],nonce[33];
+    runtime_usb("HELLO",reply,sizeof(reply));assert(strstr(reply,"setup=1 id=121212121212"));
+    runtime_usb("SET SERVER https://test.invalid",reply,sizeof(reply));assert(strstr(reply,"SETUP_REQUIRED"));
+    runtime_usb("SET OWNER +12025550123",reply,sizeof(reply));assert(strstr(reply,"OWNER_AND_PIN_REQUIRED"));
+    runtime_usb("GET CLAIM",reply,sizeof(reply));assert(strstr(reply,"SETUP_REQUIRED"));
     runtime_sim_number("+12025550123");
-    runtime_ble(1,"IDENTIFY",reply,sizeof(reply));assert(strstr(reply,"id=121212121212 cloud=1 sim_phone=+12025550123"));
+    runtime_ble(1,"IDENTIFY",reply,sizeof(reply));assert(strstr(reply,"id=121212121212 cloud=1 auto=0 sim_phone=+12025550123"));
     runtime_ble(1,"CLAIM bad",reply,sizeof(reply));assert(strstr(reply,"ERR CHALLENGE"));
     const char *claim="CLAIM 0000000000000000000000000000000000000000000000000000000000000000";
     uint8_t claim_key[32],proof[32];char expected[65];memset(claim_key,0xcd,32);
@@ -105,6 +118,13 @@ int main(void)
     unsigned report_start=report_events;
     runtime_ble(1,"OWNER SET +12025550123 PIN 87654321",reply,sizeof(reply));assert(strstr(reply,"OK SAVED"));assert(runtime_settings_report_poll());
     check_report_snapshot(report_start,1,snapshot);unsigned report_count=report_events;assert(!runtime_settings_report_poll() && report_events==report_count);
+    runtime_usb("GET PHONES",reply,sizeof(reply));assert(strstr(reply,"AUTH_REQUIRED"));
+    runtime_usb("AUTH 87654321 GET PHONES",reply,sizeof(reply));assert(strstr(reply,"owner=+12025550123"));
+    runtime_usb("SET PIN 123456",reply,sizeof(reply));assert(strstr(reply,"AUTH_REQUIRED"));
+    for(int i=0;i<5;i++){
+        runtime_usb("AUTH 000000 SET PIN 123456",reply,sizeof(reply));assert(strstr(reply,"AUTH_FAILED"));
+    }
+    runtime_usb("AUTH 87654321 GET PHONES",reply,sizeof(reply));assert(strstr(reply,"AUTH_BLOCKED"));
     runtime_ble(1,claim,reply,sizeof(reply));assert(strstr(reply,"AUTH_REQUIRED"));
     runtime_ble(1,"GET CONFIG",reply,sizeof(reply));assert(strstr(reply,"AUTH_REQUIRED"));
     runtime_ble(1,"CHALLENGE",reply,sizeof(reply));
@@ -121,6 +141,20 @@ int main(void)
     runtime_ble(2,wire,reply,sizeof(reply));assert(strstr(reply,"AUTH_REQUIRED"));
     runtime_ble(2,"CHALLENGE",reply,sizeof(reply));assert(sscanf(strstr(reply,"nonce="),"nonce=%32s",nonce)==1);
     clock_us=1800LL*1000000;request(key,nonce,1,"STATUS",wire);runtime_ble(2,wire,reply,sizeof(reply));assert(strstr(reply,"AUTH_REQUIRED"));
+    automatic_cloud=true;
+    runtime_sms("+12025550124","GET CLAIM",reply,sizeof(reply));assert(!strcmp(reply,"ERR FORBIDDEN"));
+    runtime_sms("+12025550123","GET CLAIM",reply,sizeof(reply));assert(strstr(reply,"REGISTRATION_PENDING") && !strstr(reply,"claim_"));
+    assert(runtime_settings_report_poll());
+    registered_cloud=true;
+    runtime_usb("AUTH 87654321 GET CLAIM",reply,sizeof(reply));assert(strstr(reply,"claim=claim_"));
+    runtime_usb("AUTH 87654321 UPLOAD NOW",reply,sizeof(reply));assert(strstr(reply,"UPLOAD_QUEUED"));
+    assert(runtime_settings_report_poll());
+    runtime_sms("+12025550123"," get  claim\r\n",reply,sizeof(reply));assert(strstr(reply,"id=121212121212 claim=claim_"));
+    claimed_cloud=true;
+    runtime_sms("+12025550123","GET CLAIM",reply,sizeof(reply));assert(strstr(reply,"ALREADY_CLAIMED") && !strstr(reply,"claim_"));
+    runtime_sms("+12025550124","UPLOAD NOW",reply,sizeof(reply));assert(strstr(reply,"FORBIDDEN"));
+    runtime_sms("+12025550123","UPLOAD NOW",reply,sizeof(reply));assert(strstr(reply,"UPLOAD_QUEUED"));
+    assert(runtime_settings_report_poll());assert(!runtime_settings_report_poll());
     runtime_sms("+12025550123","GET BLEKEY",reply,sizeof(reply));assert(strstr(reply,"OK ble_key=abab"));
     runtime_sms("+12025550124","AUTH 87654321",reply,sizeof(reply));assert(strstr(reply,"OK AUTH"));
     runtime_sms("+12025550124","GET BLEKEY",reply,sizeof(reply));assert(strstr(reply,"FORBIDDEN"));
@@ -181,5 +215,27 @@ int main(void)
     runtime_sms("+12025550125","AUTH 87654321",reply,sizeof(reply));assert(!reply[0]);
     clock_us=1501LL*1000000;runtime_sms("+12025550124","STATUS",reply,sizeof(reply));assert(strstr(reply,"AUTH required"));
     runtime_quiesce();runtime_ble(3,"CHALLENGE",reply,sizeof(reply));assert(strstr(reply,"SLEEPING"));
+    uint32_t before=saved.revision;
+    runtime_server("SET EXT_SEND 120 BAT_RECORD 60 BAT_SEND_EVERY 2 LOW_SEND_EVERY 1",reply,sizeof(reply));
+    assert(strstr(reply,"OK settings=1") && strstr(reply,"ext_send=120") && strstr(reply,"bat_record=60 bat_send_every=2"));
+    assert(saved.revision==before+1 && saved.timing.low_send_every==1 && saved.timing.ext_record==30);
+    runtime_server("SET EXT_MOVING_RECORD 1",reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==before+1);
+    runtime_server("SET LOW_BATTERY 100",reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==before+1);
+    runtime_server("GET TIMING",reply,sizeof(reply));assert(!strcmp(reply,"OK ext_record=30 ext_moving_record=10 ext_send=120 bat_record=60 bat_send_every=2 low_record=900 low_send_every=1 low_battery=50"));
+    {
+        // Settings stored by firmware before timing existed (report state 1, config 3) survive the upgrade.
+        typedef struct {uint32_t revision;uint16_t length,next_part;uint8_t total_parts,expedite;char snapshot[SETTINGS_REPORT_MAX_BYTES+1];} item_v1_t;
+        typedef struct {uint32_t version;tracker_config_v3_t config;uint32_t reported_revision;uint8_t reported_valid,count;item_v1_t items[2];} state_v1_t;
+        static state_v1_t old;memset(&old,0,sizeof(old));
+        old.version=1;memcpy(&old.config,&saved,sizeof(old.config));old.config.version=3;old.config.revision=77;
+        old.reported_revision=77;old.reported_valid=1;
+        memcpy(report_state,&old,sizeof(old));report_state_size=sizeof(old);
+        tracker_config_t upgraded;assert(settings_report_config_load(&upgraded)==ESP_OK);
+        assert(upgraded.version==TRACKER_VERSION && upgraded.revision==77 && !strcmp(upgraded.phones[0],saved.phones[0]));
+        assert(!memcmp(upgraded.ble_key,saved.ble_key,32) && tracker_config_valid(&upgraded));
+        assert(upgraded.timing.ext_send==600 && upgraded.timing.bat_send_every==4 && upgraded.timing.low_record==900);
+        assert(settings_report_config_save(&upgraded) && report_state_size!=sizeof(old));
+        tracker_config_t again;assert(settings_report_config_load(&again)==ESP_OK && !memcmp(&again,&upgraded,sizeof(again)));
+    }
     puts("PASS: BLE auth, settings snapshot chunks, redaction, bounded atomic outbox, PIN handling");
 }

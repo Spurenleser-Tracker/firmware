@@ -36,6 +36,13 @@ esp_err_t config_load(tracker_config_t *config)
         if (!tracker_config_valid(config)) return ESP_ERR_INVALID_STATE;
         return config_save(config) ? ESP_OK : ESP_FAIL;
     }
+    if (config->version == 3 && size == sizeof(tracker_config_v3_t)) {
+        tracker_config_v3_t old;
+        memcpy(&old, config, sizeof(old));
+        tracker_config_upgrade(&old, config);
+        if (!tracker_config_valid(config)) return ESP_ERR_INVALID_STATE;
+        return config_save(config) ? ESP_OK : ESP_FAIL;
+    }
     return size == sizeof(*config) && tracker_config_valid(config) ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 

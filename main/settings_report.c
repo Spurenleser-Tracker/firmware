@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define REPORT_STATE_VERSION 1
+#define REPORT_STATE_VERSION 2
 #define REPORT_QUEUE_CAPACITY 2
 #define REPORT_CHUNK_BYTES 48
 #define REPORT_CHUNK_COUNT ((SETTINGS_REPORT_MAX_BYTES+REPORT_CHUNK_BYTES-1)/REPORT_CHUNK_BYTES)
@@ -30,13 +30,42 @@ typedef struct {
     report_item_t items[REPORT_QUEUE_CAPACITY];
 } report_state_t;
 
+// Version 1 stored settings layout 3; it is upgraded in memory and written back as version 2 on the next store.
+typedef struct {
+    uint32_t version;
+    tracker_config_v3_t config;
+    uint32_t reported_revision;
+    uint8_t reported_valid;
+    uint8_t count;
+    report_item_t items[REPORT_QUEUE_CAPACITY];
+} report_state_v1_t;
+
+static esp_err_t state_load_v1(nvs_handle_t handle,report_state_t *state)
+{
+    report_state_v1_t *old=calloc(1,sizeof(*old));
+    if(!old)return ESP_ERR_NO_MEM;
+    size_t size=sizeof(*old);
+    esp_err_t error=nvs_get_blob(handle,"state",old,&size);
+    if(error==ESP_OK && (size!=sizeof(*old) || old->version!=1 || old->config.version!=3))error=ESP_ERR_INVALID_STATE;
+    if(error==ESP_OK) {
+        state->version=REPORT_STATE_VERSION;
+        tracker_config_upgrade(&old->config,&state->config);
+        state->reported_revision=old->reported_revision;state->reported_valid=old->reported_valid;state->count=old->count;
+        memcpy(state->items,old->items,sizeof(state->items));
+    }
+    free(old);return error;
+}
+
 static report_state_t *state_alloc(void)
 { return calloc(1,sizeof(report_state_t)); }
 
 static esp_err_t state_load(nvs_handle_t handle,report_state_t *state)
 {
-    size_t size=sizeof(*state);
-    esp_err_t error=nvs_get_blob(handle,"state",state,&size);
+    size_t size=0;
+    esp_err_t error=nvs_get_blob(handle,"state",NULL,&size);
+    if(error!=ESP_OK)return error;
+    if(size==sizeof(report_state_v1_t)) {error=state_load_v1(handle,state);size=sizeof(*state);}
+    else {size=sizeof(*state);error=nvs_get_blob(handle,"state",state,&size);}
     if(error!=ESP_OK)return error;
     if(size!=sizeof(*state) || state->version!=REPORT_STATE_VERSION || state->count>REPORT_QUEUE_CAPACITY)return ESP_ERR_INVALID_STATE;
     for(unsigned i=0;i<state->count;i++) {

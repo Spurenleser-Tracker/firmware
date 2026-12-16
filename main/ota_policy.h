@@ -7,6 +7,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
+
+static inline bool ota_manifest_due(time_t last,time_t now)
+{
+    return last==0 || now<last || now-last>=3600;
+}
 
 typedef struct {
     uint32_t release,size;

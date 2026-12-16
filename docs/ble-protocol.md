@@ -59,7 +59,7 @@ it. The device stores the key in unencrypted flash.
 
 ## Cloud onboarding
 
-`IDENTIFY` returns `OK id=<12hex> cloud=<0|1> sim_phone=<number|-> upload=1`.
+`IDENTIFY` returns `OK id=<12hex> cloud=<0|1> auto=<0|1> sim_phone=<number|-> upload=1`.
 The ID uses the Wi-Fi station MAC. The SIM number comes from `AT+CNUM` when
 available. The app asks the user to confirm or enter it.
 
@@ -88,3 +88,15 @@ key before writing ownership.
 Deep sleep closes the BLE connection. On reset the tracker opens a two-minute
 configuration window if Bluetooth is enabled. See the [power policy](runtime.md#power-and-motion)
 and [command reference](commands.md#command-reference).
+
+### Automatic registration (firmware 0.12.0+)
+
+When `IDENTIFY` includes `auto=1`, configure owner and network before requesting
+an account challenge. Send `UPLOAD NOW`, then poll authenticated `GET CLOUD`
+until `registered=1`. This uses the board's mobile connection, not the phone's
+Bluetooth connection, to register its persisted credentials. Android waits up
+to five minutes and retains settings/drafts on timeout. A server status of 409
+requires resolving an identity conflict; it must not trigger key regeneration.
+Then use the existing server challenge and `CLAIM` proof exchange. After the
+account link succeeds, request another upload. With `auto=0` or no `auto` field,
+keep the legacy preflight and challenge flow.

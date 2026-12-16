@@ -1,4 +1,7 @@
+#include "status_led.h"
 #include "uploader.h"
+#include "cloud.h"
+#include "esp_mac.h"
 #include "ota.h"
 #include "runtime.h"
 #include "upload_queue.h"
@@ -132,9 +135,8 @@ static upload_result_t upload_attempt(const tracker_config_t *config,bool prefer
     int64_t started=esp_timer_get_time();
     upload_result_t report={.kind=UPLOAD_SKIPPED};
     if(!config->phones[0][0] || !config->apn[0] || strncmp(config->server,"https://",8) || time(NULL)<1735689600)return report;
-    nvs_handle_t handle;char token[128];size_t length=sizeof(token);
-    if(nvs_open("cloud",NVS_READONLY,&handle)!=ESP_OK)return report;
-    esp_err_t loaded=nvs_get_str(handle,"device_token",token,&length);nvs_close(handle);if(loaded!=ESP_OK)return report;
+    char token[128];
+    if(!cloud_token(token,sizeof(token)))return report;
     upload_batch_t *batch=calloc(1,sizeof(*batch));reply_t *reply=calloc(1,sizeof(*reply));
     if(!batch || !reply){free(batch);free(reply);return report;}
     int64_t stage=esp_timer_get_time();
@@ -152,6 +154,22 @@ static upload_result_t upload_attempt(const tracker_config_t *config,bool prefer
     size_t end=strlen(config->server);while(end && config->server[end-1]=='/')end--;
     snprintf(url,sizeof(url),"%.*s/v1/telemetry",(int)end,config->server);
     snprintf(authorization,sizeof(authorization),"Bearer %s",token);
+    if(cloud_automatic() && !cloud_claimed()) {
+        uint8_t mac[6];char id[13],registration_url[180],body[160];
+        if(esp_read_mac(mac,ESP_MAC_WIFI_STA)!=ESP_OK){report.kind=UPLOAD_STORAGE_FAILED;goto disconnect;}
+        for(unsigned i=0;i<6;i++)snprintf(id+i*2,3,"%02x",mac[i]);
+        snprintf(registration_url,sizeof(registration_url),"%.*s/v1/device/register",(int)end,config->server);
+        snprintf(body,sizeof(body),"{\"device_id\":\"%s\",\"claim_code\":\"%s\"}",id,cloud_claim_code());
+        int status=exchange("register",registration_url,authorization,body,reply);
+        memset(body,0,sizeof(body));atomic_store(&last_status,status);report.http_status=status;
+        if(status!=200){report.kind=reply->transport_failed?UPLOAD_TRANSPORT_FAILED:UPLOAD_HTTP_FAILED;goto disconnect;}
+        cJSON *root=cJSON_Parse(reply->data),*linked=cJSON_GetObjectItemCaseSensitive(root,"claimed"),*identity=cJSON_GetObjectItemCaseSensitive(root,"device_id");
+        bool valid=cJSON_IsBool(linked) && cJSON_IsString(identity) && !strcmp(identity->valuestring,id);
+        bool is_claimed=cJSON_IsTrue(linked);cJSON_Delete(root);
+        if(!valid){report.kind=UPLOAD_HTTP_FAILED;goto disconnect;}
+        if(!cloud_confirm(is_claimed)){report.kind=UPLOAD_STORAGE_FAILED;goto disconnect;}
+        if(!is_claimed)goto disconnect;
+    }
     int64_t deadline=esp_timer_get_time()+35000000;
     stage=esp_timer_get_time();
     memset(reply,0,sizeof(*reply));
@@ -187,6 +205,7 @@ static upload_result_t upload_attempt(const tracker_config_t *config,bool prefer
         log_stage("ack_persist",stage);
         if(!persisted){report.kind=UPLOAD_STORAGE_FAILED;ESP_LOGW("upload","Cannot persist acknowledgement; will replay safely");break;}
         report.acknowledged+=batch->count;
+        status_led_acknowledged();
         ESP_LOGI("upload","Server acknowledged %u events",batch->count);
         stage=esp_timer_get_time();
         if(stage>=deadline)break;
@@ -198,7 +217,8 @@ static upload_result_t upload_attempt(const tracker_config_t *config,bool prefer
     bool external_power;int battery_percent;
     runtime_power(&external_power,&battery_percent);
     stage=esp_timer_get_time();
-    if(!ota_check(config,authorization,external_power,battery_percent))report.kind=UPLOAD_TRANSPORT_FAILED;
+    if(!ota_check(config,authorization,external_power,battery_percent))
+        ESP_LOGW("ota","Update transport failed; retry at the next hourly check");
     log_stage("ota_check",stage);
 disconnect:
     if(report.kind==UPLOAD_TRANSPORT_FAILED)atomic_store(&last_status,-2);

@@ -1,3 +1,4 @@
+#include "status_led.h"
 #include "ble_transport.h"
 #include "runtime.h"
 #include "esp_log.h"
@@ -52,12 +53,14 @@ static int event(struct ble_gap_event *ev,void *arg)
         portENTER_CRITICAL(&mux);
         connection=ev->connect.conn_handle;generation++;input_used=0;output[0]=0;
         portEXIT_CRITICAL(&mux);
+        status_led_set(STATUS_LED_BLUETOOTH,true);
         ble_gap_security_initiate(connection);
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         portENTER_CRITICAL(&mux);
         connection=BLE_HS_CONN_HANDLE_NONE;generation++;input_used=0;output[0]=0;
         portEXIT_CRITICAL(&mux);
+        status_led_set(STATUS_LED_BLUETOOTH,false);
         advertise();break;
     case BLE_GAP_EVENT_REPEAT_PAIRING:
         // Bonding encrypts transport; the independent application key authorizes commands.
@@ -154,6 +157,8 @@ void tracker_ble_stop(void)
 {
     if(!active) return;
     active=false;ble_gap_adv_stop();
+    status_led_set(STATUS_LED_BLUETOOTH,false);
+    status_led_set(STATUS_LED_BLE_ERROR,false);
     if(connection!=BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(connection,BLE_ERR_REM_USER_CONN_TERM);
     if(nimble_port_stop()==0) nimble_port_deinit();
 }

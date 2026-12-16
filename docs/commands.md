@@ -1,6 +1,6 @@
 # Commands and SMS
 
-The tracker accepts one ASCII command per SMS or authenticated BLE request.
+The tracker accepts one ASCII command per SMS, USB line or authenticated BLE request.
 Command names and ON/OFF ignore case. Phone numbers use `+` and 7–15 digits.
 The SMS command PIN uses 6–8 digits and is separate from the SIM PIN.
 
@@ -43,7 +43,10 @@ sending the key by SMS. See the [BLE protocol](ble-protocol.md).
 | `PIN SET <PIN>`, `PHONE ADD <phone>`, `PHONE DEL <phone>` | Legacy administration commands for PINs and trusted numbers. |
 | `GET BLEKEY`, `SET BLE_KEY <64hex>` | Owner administration. The backend command channel cannot use either operation. |
 | `BT ON`, `BT OFF` | Administration or open commissioning. OFF stops advertising and shuts down the BLE stack after a reply window. |
-| `UPLOAD NOW` | Returns `ERR NOT_IMPLEMENTED`. The firmware schedules cellular exchanges. |
+| `UPLOAD NOW` | Owner only: queues a cellular exchange; returns `OK UPLOAD_QUEUED`. It runs on the next work cycle. |
+| `IDENTIFY` | Owner only over SMS: returns the device ID, cloud capability and automatic registration flag. |
+| `GET CLOUD` | Owner only over SMS: returns the last HTTP status, `registered` and `claimed`. |
+| `GET CLAIM` | Owner only over SMS: returns ID and the unused code after automatic registration; never returns the device token. |
 
 ## Atomic settings batches
 
@@ -104,3 +107,31 @@ include full bodies for `STATUS`, `LOC` and `HELP`. Handle console captures
 as private data because sender numbers and locations can appear in them.
 
 For modem commands see the [SIM7000 AT manual](https://simcom.ee/documents/SIM7000x/SIM7000%20Series_AT%20Command%20Manual_V1.04.pdf).
+
+
+New configurations default mobile data roaming to enabled. `SET ROAMING OFF`
+disables it. Loading an existing saved configuration preserves its roaming value;
+upgrading the firmware does not reset that choice.
+
+## USB setup (0.13.6 and later)
+
+Run `python tools/usb_setup.py --port /dev/ttyACM0` with the ESP-IDF Python
+environment and the correct serial port. Close other serial monitors.
+Use a trusted computer and cable. PIN entry is hidden on screen, but the
+serial connection is plaintext and private builds can log GNSS fixes.
+
+Enter the owner's international phone number and a new 6–8 digit PIN twice.
+Enter a blank phone for read-only access. After setup the utility prompts
+for the current PIN once and sends it with each command. Use NETWORK to
+select the operator APN and HTTPS server. For APN credentials use SET and
+enter the parameter/value pairs at the hidden prompt. Check GET NETWORK,
+UPLOAD NOW, GET CLOUD, then GET CLAIM after registration. Enter the ID and
+claim code on the website. Use EXIT to close the terminal.
+
+Wire format is 115200 8N1, printable ASCII with LF or CRLF. Replies start
+with `USB ` among diagnostic logs. `USB HELLO` returns the ID and setup
+flag. Before provisioning use `USB SET OWNER <phone> PIN <pin>` or read
+STATUS, GET CONFIG, GET NETWORK, GET TIMING and LOC. After provisioning
+use `USB AUTH <pin> <command>` for each request. Five wrong PINs block
+USB authentication for 30 minutes while powered. No authorized USB session
+survives a command. Do not retry a write automatically after a timeout.

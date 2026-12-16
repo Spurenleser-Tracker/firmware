@@ -1,4 +1,6 @@
 #include "runtime.h"
+#include "cloud.h"
+#include <strings.h>
 #include "storage.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +23,7 @@ static unsigned failures;
 static char nonce[33];
 static char device_id[13], sim_number[17];
 static uint8_t claim_key[32];
-static bool provisioned,quiesced;
+static bool provisioned,quiesced,upload_requested;
 static bool boot_report_checked;
 static bool server_snapshot_for(tracker_t *source,char *reply,unsigned capacity);
 static bool runtime_save_config(const tracker_config_t *config)
@@ -44,12 +46,8 @@ void runtime_init(void)
     ESP_ERROR_CHECK(config_load(&tracker.config));
     tracker.save=runtime_save_config;tracker.hash=pin_hash;
     uint8_t mac[6]; ESP_ERROR_CHECK(esp_read_mac(mac,ESP_MAC_WIFI_STA));hex(mac,6,device_id);
-    nvs_handle_t credentials;
-    if(nvs_open("cloud",NVS_READONLY,&credentials)==ESP_OK) {
-        size_t size=sizeof(claim_key);
-        provisioned=nvs_get_blob(credentials,"claim_key",claim_key,&size)==ESP_OK && size==sizeof(claim_key);
-        nvs_close(credentials);
-    }
+    ESP_ERROR_CHECK(cloud_init());
+    provisioned=cloud_key(claim_key);
 }
 void runtime_quiesce(void)
 {
@@ -84,7 +82,8 @@ bool runtime_settings_report_poll(void)
             free(snapshot);
         }
     }
-    bool expedited=settings_report_poll();
+    bool expedited=settings_report_poll() || upload_requested;
+    upload_requested=false;
     xSemaphoreGive(lock);return expedited;
 }
 void runtime_storage(bool sd, bool flash)
@@ -105,10 +104,76 @@ void runtime_fix(const tracker_fix_t *fix)
     strcpy(tracker.utc,fix->utc);
     xSemaphoreGive(lock);
 }
+static bool local_cloud_command(bool owner,const char *command,char *reply,unsigned capacity)
+{
+    char verb[16]={0},argument[16]={0},extra;
+    int fields=sscanf(command,"%15s %15s %c",verb,argument,&extra);
+    bool identify=fields==1 && !strcasecmp(verb,"IDENTIFY");
+    bool status=fields==2 && !strcasecmp(verb,"GET") && !strcasecmp(argument,"CLOUD");
+    bool claim=fields==2 && !strcasecmp(verb,"GET") && !strcasecmp(argument,"CLAIM");
+    bool upload=fields==2 && !strcasecmp(verb,"UPLOAD") && !strcasecmp(argument,"NOW");
+    if(!identify && !status && !claim && !upload)return false;
+    if(!owner){snprintf(reply,capacity,"ERR FORBIDDEN");return true;}
+    if(identify)snprintf(reply,capacity,"OK id=%s cloud=%u auto=%u sim_phone=%s upload=1",device_id,provisioned,cloud_automatic(),sim_number[0]?sim_number:"-");
+    else if(status)snprintf(reply,capacity,"OK upload=1 status=%d registered=%u claimed=%u",uploader_last_status(),cloud_registered(),cloud_claimed());
+    else if(upload){upload_requested=true;snprintf(reply,capacity,"OK UPLOAD_QUEUED");}
+    else if(cloud_claimed())snprintf(reply,capacity,"ERR ALREADY_CLAIMED id=%s",device_id);
+    else if(!cloud_automatic())snprintf(reply,capacity,"ERR LEGACY_PROVISIONING id=%s",device_id);
+    else if(!cloud_registered()){upload_requested=true;snprintf(reply,capacity,"ERR REGISTRATION_PENDING id=%s; retry GET CLAIM after GET CLOUD registered=1",device_id);}
+    else snprintf(reply,capacity,"OK id=%s claim=%s",device_id,cloud_claim_code());
+    return true;
+}
+void runtime_usb(const char *request,char *reply,unsigned capacity)
+{
+    static unsigned attempts;
+    static uint64_t blocked_until;
+    xSemaphoreTake(lock,portMAX_DELAY);
+    const uint64_t now=esp_timer_get_time()/1000000;
+    bool setup=!tracker.config.phones[0][0];
+    const char *command=request;
+    if(quiesced) {snprintf(reply,capacity,"ERR SLEEPING");goto end;}
+    if(!strcasecmp(request,"HELLO")) {
+        snprintf(reply,capacity,"OK setup=%u id=%s",setup,device_id);
+        goto end;
+    }
+    // A USB UART has no reliable disconnect event. Authenticate each request separately.
+    if(!setup) {
+        if(now<blocked_until) {snprintf(reply,capacity,"ERR AUTH_BLOCKED");goto end;}
+        char pin[9]={0};
+        int offset=0;
+        if(sscanf(request,"AUTH %8[0-9]%n",pin,&offset)!=1 || strlen(pin)<6 ||
+           request[offset]!=' ' || !request[offset+1]) {
+            snprintf(reply,capacity,"ERR AUTH_REQUIRED");goto end;
+        }
+        uint8_t hash[32]={0};
+        unsigned diff=!pin_hash(tracker.config.salt,pin,hash);
+        for(unsigned i=0;i<32;++i)diff|=hash[i]^tracker.config.pin_hash[i];
+        if(diff) {
+            if(++attempts>=5) {blocked_until=now+1800;attempts=0;}
+            snprintf(reply,capacity,"ERR AUTH_FAILED");goto end;
+        }
+        attempts=0;
+        command=request+offset+1;
+    } else if(strcasecmp(request,"STATUS") && strcasecmp(request,"GET CONFIG") &&
+              strcasecmp(request,"GET NETWORK") && strcasecmp(request,"GET TIMING") &&
+              strcasecmp(request,"LOC") && strncasecmp(request,"SET OWNER ",10)) {
+        snprintf(reply,capacity,"ERR SETUP_REQUIRED");goto end;
+    }
+    if(strlen(command)>=TRACKER_COMMAND_SIZE) {snprintf(reply,capacity,"ERR TOO_LONG");goto end;}
+    if(!local_cloud_command(!setup,command,reply,capacity)) {
+        tracker_command(&tracker,(tracker_origin_t){CHANNEL_USB,NULL,!setup},now,command,reply,capacity);
+        if(!reply[0])snprintf(reply,capacity,"ERR COMMAND");
+    }
+end:
+    xSemaphoreGive(lock);
+}
+
 void runtime_sms(const char *phone,const char *command,char *reply,unsigned capacity)
 {
     xSemaphoreTake(lock,portMAX_DELAY);
-    tracker_command(&tracker,(tracker_origin_t){CHANNEL_SMS,phone,false},esp_timer_get_time()/1000000,command,reply,capacity);
+    bool owner=phone && tracker.config.phones[0][0] && !strcmp(phone,tracker.config.phones[0]);
+    if(!local_cloud_command(owner,command,reply,capacity))
+        tracker_command(&tracker,(tracker_origin_t){CHANNEL_SMS,phone,false},esp_timer_get_time()/1000000,command,reply,capacity);
     xSemaphoreGive(lock);
 }
 void runtime_sim_number(const char *number)
@@ -119,11 +184,8 @@ void runtime_sim_number(const char *number)
 }
 static void ble_command(bool authenticated,uint64_t now,const char *command,char *reply,unsigned capacity)
 {
-    if(!strcmp(command,"IDENTIFY")) {
-        snprintf(reply,capacity,"OK id=%s cloud=%u sim_phone=%s upload=1",device_id,provisioned,sim_number[0]?sim_number:"-");
-    } else if(!strcmp(command,"GET CLOUD")) {
-        snprintf(reply,capacity,"OK upload=1 status=%d",uploader_last_status());
-    } else if(!strncmp(command,"CLAIM ",6)) {
+    if(local_cloud_command(authenticated || !tracker.config.phones[0][0],command,reply,capacity))return;
+    if(!strncmp(command,"CLAIM ",6)) {
         const char *challenge=command+6;
         if(!provisioned) {snprintf(reply,capacity,"ERR NOT_PROVISIONED");return;}
         if(strlen(challenge)!=64 || strspn(challenge,"0123456789abcdef")!=64) {snprintf(reply,capacity,"ERR CHALLENGE");return;}
@@ -182,10 +244,11 @@ end:
 
 static bool remote_allowed(const char *command)
 {
-    if(!strcmp(command,"STATUS") || !strcmp(command,"LOC") || !strcmp(command,"GET CONFIG") || !strcmp(command,"GET NETWORK") || !strcmp(command,"GET PHONES") || !strcmp(command,"GET SETTINGS"))return true;
+    if(!strcmp(command,"STATUS") || !strcmp(command,"LOC") || !strcmp(command,"GET CONFIG") || !strcmp(command,"GET NETWORK") || !strcmp(command,"GET PHONES") || !strcmp(command,"GET SETTINGS") || !strcmp(command,"GET TIMING"))return true;
     if(strncmp(command,"SET ",4) || strlen(command)>=TRACKER_COMMAND_SIZE)return false;
     char copy[TRACKER_COMMAND_SIZE];strcpy(copy,command+4);char *state=NULL;
-    const char *names[]={"OWNER","PIN","PHONE2","PHONE3","PHONE4","PHONE5","RECORD_INTERVAL","SEND_INTERVAL","BT","ROAMING","APN","APN_USER","APN_PASS","SERVER"};
+    const char *names[]={"OWNER","PIN","PHONE2","PHONE3","PHONE4","PHONE5","RECORD_INTERVAL","SEND_INTERVAL","BT","ROAMING","APN","APN_USER","APN_PASS","SERVER",
+        "EXT_RECORD","EXT_MOVING_RECORD","EXT_SEND","BAT_RECORD","BAT_SEND_EVERY","LOW_RECORD","LOW_SEND_EVERY","LOW_BATTERY"};
     unsigned pairs=0;
     for(char *name=strtok_r(copy," ",&state);name;name=strtok_r(NULL," ",&state)) {
         bool found=false;for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)if(!strcmp(name,names[i]))found=true;
@@ -196,13 +259,14 @@ static bool remote_allowed(const char *command)
 }
 static bool server_snapshot_for(tracker_t *source,char *reply,unsigned capacity)
 {
-    char config[256],network[320],phones[160];
+    char config[256],network[320],phones[160],timing[200];
     tracker_origin_t origin={CHANNEL_SERVER,NULL,true};uint64_t now=esp_timer_get_time()/1000000;
     tracker_command(source,origin,now,"GET CONFIG",config,sizeof(config));
     tracker_command(source,origin,now,"GET NETWORK",network,sizeof(network));
     tracker_command(source,origin,now,"GET PHONES",phones,sizeof(phones));
-    int n=snprintf(reply,capacity,"OK settings=1 %s %s %s",config+3,network+3,phones+3);
-    return n>=0 && (unsigned)n<capacity && strlen(config)<sizeof(config)-1 && strlen(network)<sizeof(network)-1 && strlen(phones)<sizeof(phones)-1;
+    tracker_command(source,origin,now,"GET TIMING",timing,sizeof(timing));
+    int n=snprintf(reply,capacity,"OK settings=1 %s %s %s %s",config+3,network+3,phones+3,timing+3);
+    return n>=0 && (unsigned)n<capacity && strlen(config)<sizeof(config)-1 && strlen(network)<sizeof(network)-1 && strlen(phones)<sizeof(phones)-1 && strlen(timing)<sizeof(timing)-1;
 }
 void runtime_server(const char *command,char *reply,unsigned capacity)
 {

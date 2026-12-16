@@ -28,6 +28,13 @@ static bool accepts(cJSON *root,uint32_t failed)
 }
 int main(void)
 {
+    const time_t start=1760000000;
+    assert(ota_manifest_due(0,start));
+    assert(!ota_manifest_due(start,start));
+    assert(!ota_manifest_due(start,start+3599));
+    assert(ota_manifest_due(start,start+3600));
+    assert(ota_manifest_due(start,start+7200));
+    assert(ota_manifest_due(start,start-3600));
     cJSON *root=offer();
     assert(accepts(root,0));assert(!accepts(root,TRACKER_FIRMWARE_RELEASE+1));cJSON_Delete(root);
     const char *identities[]={"board_id","chip","layout_id","project_name","signature_algorithm","key_id","signature"};
