@@ -57,4 +57,4 @@ firmware before writing flash.
 - [Spurenleser project](https://github.com/Spurenleser-Tracker/spurenleser) covers the system and board hardware.
 - [Spurenleser Android client](https://github.com/Spurenleser-Tracker/android) handles setup and device management.
 - [Spurenleser backend](https://github.com/Spurenleser-Tracker/backend) handles device accounts, telemetry, remote commands and firmware releases.
-- [Project board](https://github.com/orgs/Spurenleser-Tracker/projects/1) tracks work across repositories.
+- [Issues](https://github.com/Spurenleser-Tracker/firmware/issues)
