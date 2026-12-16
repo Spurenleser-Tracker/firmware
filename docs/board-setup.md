@@ -143,10 +143,10 @@ images. Device tokens, NVS images, backups and private signing keys are excluded
 These are USB installation files, not a signed OTA publication.
 
 The latest successful `main` build publishes the bundle at
-`https://matviienkop.github.io/spurenleser-firmware/`. Enable GitHub Actions as
+`https://spurenleser-tracker.github.io/firmware/`. Enable GitHub Actions as
 the deployment source in that repository's **Settings → Pages** once before
 the first publication. Other branches and pull requests cannot deploy it.
-The landing site's [USB installer](https://matviienkop.github.io/spurenleser/install/)
+The landing site's [USB installer](https://spurenleser-tracker.github.io/spurenleser/install/)
 reads this publication, so it follows tested `main` builds automatically.
 
 The installer requires a desktop browser with Web Serial, such as Chrome or

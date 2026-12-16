@@ -22,7 +22,7 @@ OTA operation before it can enter deep sleep.
 
 Keep the CMake project version and `main/firmware_identity.h` aligned when
 building a new release. Each hardware target needs its own identity and a
-matching board catalog entry. See the [backend publishing guide](https://github.com/matviienkop/spurenleser-backend/blob/main/firmware/README.md).
+matching board catalog entry. See the [backend publishing guide](https://github.com/Spurenleser-Tracker/backend/blob/main/firmware/README.md).
 
 The server manifest supplies these signing fields.
 
