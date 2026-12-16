@@ -115,7 +115,7 @@ def package(build, output, commit):
         "manifest.json updates an existing matching layout (app + OTA selection).\n"
         "manifest-install.json installs the bootloader and partition table as well.\n"
         "Do not merge images across gaps or erase flash: NVS and telemetry occupy those gaps.\n"
-        "Use the browser installer: https://matviienkop.github.io/spurenleser/install/\n"
+        "Use the browser installer: https://spurenleser-tracker.github.io/spurenleser/install/\n"
         "Firmware 0.12.0+ generates keys; configure the owner and network by SMS or Android, then claim the board.\n"
         "Verify this bundle with: sha256sum -c SHA256SUMS\n")
     checksums = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(output).as_posix()}"

@@ -35,7 +35,7 @@ source fetched by the ESP-IDF build.
 Every successful GitHub Actions run saves a versioned USB firmware bundle and
 SHA-256 checksums for 30 days. Open the **Firmware** run and download its artifact.
 The latest successful `main` build also publishes the files used by the
-[browser installer](https://matviienkop.github.io/spurenleser/install/).
+[browser installer](https://spurenleser-tracker.github.io/spurenleser/install/).
 See [CI artifacts and browser installation](docs/board-setup.md#ci-artifacts-and-browser-installation).
 The [board setup guide](docs/board-setup.md) covers provisioning, USB flashing
 and hardware checks. Confirm the board revision and the device's existing
@@ -53,8 +53,8 @@ firmware before writing flash.
 
 ## Related repositories
 
-- [Spurenleser website](https://matviienkop.github.io/spurenleser/) describes the system.
-- [Spurenleser project](https://github.com/matviienkop/spurenleser) covers the system and board hardware.
-- [Spurenleser Android client](https://github.com/matviienkop/spurenleser-android-client) handles setup and device management.
-- [Spurenleser backend](https://github.com/matviienkop/spurenleser-backend) handles device accounts, telemetry, remote commands and firmware releases.
-- [Project board](https://github.com/users/matviienkop/projects/2) tracks work across repositories.
+- [Spurenleser website](https://spurenleser-tracker.github.io/spurenleser/) describes the system.
+- [Spurenleser project](https://github.com/Spurenleser-Tracker/spurenleser) covers the system and board hardware.
+- [Spurenleser Android client](https://github.com/Spurenleser-Tracker/android) handles setup and device management.
+- [Spurenleser backend](https://github.com/Spurenleser-Tracker/backend) handles device accounts, telemetry, remote commands and firmware releases.
+- [Issues](https://github.com/Spurenleser-Tracker/firmware/issues)
