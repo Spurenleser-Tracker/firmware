@@ -248,7 +248,7 @@ static bool remote_allowed(const char *command)
     if(strncmp(command,"SET ",4) || strlen(command)>=TRACKER_COMMAND_SIZE)return false;
     char copy[TRACKER_COMMAND_SIZE];strcpy(copy,command+4);char *state=NULL;
     const char *names[]={"OWNER","PIN","PHONE2","PHONE3","PHONE4","PHONE5","RECORD_INTERVAL","SEND_INTERVAL","BT","ROAMING","APN","APN_USER","APN_PASS","SERVER",
-        "EXT_RECORD","EXT_MOVING_RECORD","EXT_SEND","BAT_RECORD","BAT_SEND_EVERY","LOW_RECORD","LOW_SEND_EVERY","LOW_BATTERY"};
+        "EXT_RECORD","EXT_MOVING_RECORD","EXT_SEND","BAT_RECORD","BAT_SEND_EVERY","LOW_RECORD","LOW_SEND_EVERY","LOW_BATTERY","BAT_MOVING_RECORD"};
     unsigned pairs=0;
     for(char *name=strtok_r(copy," ",&state);name;name=strtok_r(NULL," ",&state)) {
         bool found=false;for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)if(!strcmp(name,names[i]))found=true;

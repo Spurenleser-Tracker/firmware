@@ -1,4 +1,5 @@
 #include "status_led.h"
+#include "board.h"
 void status_led_set(status_led_flag_t flag, bool enabled) {(void)flag;(void)enabled;}
 #include "modem.h"
 #include "runtime.h"
@@ -17,7 +18,8 @@ static bool fail_network_mode,fail_apn,fail_dial,late_dial;
 static const char *clock_reply="\r\n+CCLK: \"26/12/07,13:00:00+04\"\r\nOK\r\n";
 static const char *gsm_radio="\r\n+CPSI: GSM,Online,001-01,private-cell-info\r\nOK\r\n";
 static const char *lte_radio="\r\n+CPSI: LTE CAT-M1,Online,001-01,private-cell-info\r\nOK\r\n";
-tracker_config_t runtime_config(void) {tracker_config_t config={0};strcpy(config.apn,"test.apn");return config;}
+static tracker_config_t config_fixture={.apn="test.apn",.phones={"+12025550123"}};
+tracker_config_t runtime_config(void) {return config_fixture;}
 static bool persist_sms=true;static unsigned stored_sms;
 bool modem_store_sms(const char *pdu){stored_sms++;return persist_sms && pdu && *pdu;}
 static char logs[65536];
@@ -33,10 +35,48 @@ void test_log(const char *tag,const char *format,...)
 static char queue[8192],outgoing[512],command[512];
 static size_t read_at,write_at,command_at;
 static int64_t now,dial_connect_at;
+#ifdef TRACKER_TCALL
+#include "nvs.h"
+static time_t clock_base=1798588800;
+static uint64_t saved_until;
+static bool fail_nvs;
+static unsigned requests;
+static const char *agps_reply="\r\nOK\r\n\r\n+AGPS: success.\r\n";
+time_t test_clock(time_t *out)
+{
+    time_t value=clock_base+now/1000000;
+    if(out)*out=value;
+    return value;
+}
+esp_err_t nvs_open(const char *name,int mode,nvs_handle_t *handle)
+{
+    assert(!strcmp(name,"diagnostics") && mode==NVS_READWRITE);
+    *handle=1;
+    return ESP_OK;
+}
+esp_err_t nvs_get_u64(nvs_handle_t handle,const char *name,uint64_t *value)
+{
+    assert(handle==1 && !strcmp(name,"agps_until"));
+    *value=saved_until;
+    return saved_until?ESP_OK:ESP_ERR_NVS_NOT_FOUND;
+}
+esp_err_t nvs_set_u64(nvs_handle_t handle,const char *name,uint64_t value)
+{
+    assert(handle==1 && !strcmp(name,"agps_until"));
+    if(fail_nvs)return ESP_FAIL;
+    saved_until=value;
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t handle){assert(handle==1);return ESP_OK;}
+void nvs_close(nvs_handle_t handle){assert(handle==1);}
+#endif
 static bool installed,deleted,submit,fail_send;
 static const char *expected="STATUS";
 static const char *reply_override;
 static const char *gnss_override;
+#ifndef TRACKER_TCALL
+static unsigned gnss_stops,gnss_starts,antenna_commands;
+#endif
 static bool ignore_gnss,fail_delete;
 static unsigned baud;
 static bool data_mode=true;
@@ -44,7 +84,7 @@ static unsigned dtr_hangups,power_pulses;
 static bool modem_off,modem_hung;
 int gpio_set_level(int pin,int level)
 {
-    if(pin==25 && level) {data_mode=false;dtr_hangups++;}
+    if(pin==MODEM_DTR && level) {data_mode=false;dtr_hangups++;}
     if(pin==4 && level) {
         power_pulses++;
         // PWRKEY toggles power: a hung modem first switches off, the next pulse boots it clean.
@@ -66,12 +106,33 @@ static void feed(const char *text)
 bool uart_is_driver_installed(int port){(void)port;return installed;}
 esp_err_t uart_driver_install(int port,int rx,int tx,int len,void *q,int flags)
 {(void)port;(void)rx;(void)tx;(void)len;(void)q;(void)flags;installed=true;return 0;}
-esp_err_t uart_param_config(int port,const uart_config_t *config){(void)port;assert(config->baud_rate==9600);return 0;}
-esp_err_t uart_set_pin(int port,int tx,int rx,int rts,int cts){(void)port;(void)rts;(void)cts;assert(tx==27&&rx==26);return 0;}
+esp_err_t uart_param_config(int port,const uart_config_t *config){(void)port;assert(config->baud_rate==MODEM_BAUD);return 0;}
+esp_err_t uart_set_pin(int port,int tx,int rx,int rts,int cts){(void)port;(void)rts;(void)cts;assert(tx==MODEM_TX&&rx==MODEM_RX);return 0;}
 static void execute(void)
 {
     if(modem_off || modem_hung)return;
     if(!strcmp(command,"AT")) {probes++;if(data_mode || baud!=115200) return;}
+#ifdef TRACKER_TCALL
+    if(!strcmp(command,"AT+CGMM")){feed("\r\nA7670E\r\nOK\r\n");return;}
+    if(!strcmp(command,"AT+CGNSSPWR?")){feed("\r\n+CGNSSPWR: 1\r\nOK\r\n");return;}
+    if(!strcmp(command,"AT+CGNSSMODE?")){feed("\r\n+CGNSSMODE: 3\r\nOK\r\n");return;}
+    if(!strcmp(command,"AT+CGNSSINFO")){
+        if(!ignore_gnss)feed(gnss_override?gnss_override:"\r\n+CGNSSINFO: ,,,,,,,,,,,,,,,,,\r\nOK\r\n");
+        return;
+    }
+    if(!strcmp(command,"AT+CAGPS")){
+        assert(saved_until>(uint64_t)time(NULL));
+        requests++;
+        feed(agps_reply);
+        return;
+    }
+#endif
+#ifndef TRACKER_TCALL
+    if(!strcmp(command,"AT+CGNSPWR?")) {feed("\r\n+CGNSPWR: 1\r\nOK\r\n");return;}
+    if(!strcmp(command,"AT+CGNSPWR=0"))gnss_stops++;
+    if(!strcmp(command,"AT+CGNSPWR=1"))gnss_starts++;
+    if(!strcmp(command,"AT+CGPIO=0,48,1,1"))antenna_commands++;
+#endif
     if(!strcmp(command,"AT+CNMP?")){char text[48];snprintf(text,sizeof(text),"\r\n+CNMP: %d\r\nOK\r\n",cnmp);feed(text);}
     else if(!strcmp(command,"AT+CMNB?")){char text[48];snprintf(text,sizeof(text),"\r\n+CMNB: %d\r\nOK\r\n",cmnb);feed(text);}
     else if(!strcmp(command,"AT+CNMP=13") || !strcmp(command,"AT+CNMP=38")) {
@@ -133,8 +194,106 @@ static void handle(const char *phone,const char *text,char *reply,unsigned cap)
     assert(!strcmp(phone,"+12025550123"));assert(!strcmp(text,expected));handled++;
     snprintf(reply,cap,"%s",reply_override?reply_override:!strcmp(expected,"STATUS")?"OK setup=1":"secret-response");
 }
+#ifdef TRACKER_TCALL
+static void check_assistance(void)
+{
+    tracker_fix_t fix;
+    modem_diagnostics_t info;
+    assert(!modem_read_fix(&fix));
+    now+=61000000;
+    assert(!modem_read_fix(&fix) && !requests);
+    gprs_reply="\r\n+CGREG: 0,1\r\nOK\r\n";
+    modem_sms_poll(handle);
+    gnss_override="\r\n+CGNSSINFO: 3,16,,08,09,52.3,N,21.1,E,151226,224345.02,139.0,2,43.97,2.86,1.57,2.3\r\nOK\r\n";
+    assert(modem_read_fix(&fix) && !requests);
+    gnss_override=NULL;
+    assert(!modem_read_fix(&fix));
+    now+=59000000;
+    assert(!modem_read_fix(&fix) && !requests);
+    gprs_reply="\r\n+CGREG: 0,5\r\nOK\r\n";
+    now+=2000000;
+    assert(!modem_read_fix(&fix) && !requests);
+    config_fixture.roaming=true;
+    now+=61000000;
+    saved_until=time(NULL)+300;
+    assert(!modem_read_fix(&fix) && !requests);
+    now+=299000000;
+    assert(!modem_read_fix(&fix) && !requests);
+    now+=2000000;
+    fail_nvs=true;
+    assert(!modem_read_fix(&fix) && !requests);
+    fail_nvs=false;
+    now+=61000000;
+    int64_t start=now;
+    assert(!modem_read_fix(&fix) && requests==1);
+    modem_diagnostics(&info);
+    assert(!strcmp(info.agps_result,"success") && info.agps_attempts==1);
+    assert(saved_until==(uint64_t)time(NULL)+3600);
+    clock_base+=7200;
+    now=start+3599LL*1000000;
+    assert(!modem_read_fix(&fix) && requests==1);
+    agps_reply="\r\n+CAGPS: failed\r\nOK\r\n";
+    now+=2000000;
+    start=now;
+    assert(!modem_read_fix(&fix) && requests==2);
+    modem_diagnostics(&info);
+    assert(!strcmp(info.agps_result,"failed") && saved_until==(uint64_t)time(NULL)+1200);
+    now=start+1199LL*1000000;
+    assert(!modem_read_fix(&fix) && requests==2);
+    agps_reply="\r\nOK\r\n";
+    now+=2000000;
+    start=now;
+    assert(!modem_read_fix(&fix) && requests==3 && now-start>=20000000 && now-start<21000000);
+    modem_diagnostics(&info);
+    assert(!strcmp(info.agps_result,"unconfirmed"));
+    feed("\r\n+AGPS: success.\r\n");
+    assert(!modem_read_fix(&fix) && requests==3);
+    agps_reply="\r\nERROR\r\n";
+    now+=1200LL*1000000;
+    assert(!modem_read_fix(&fix) && requests==4);
+    modem_diagnostics(&info);
+    assert(!strcmp(info.agps_result,"rejected"));
+    config_fixture.roaming=false;
+    puts("PASS: A7670E automatic assistance, registration, roaming, fix reset, saved deadline, 1h/20min and URC handling");
+}
+#endif
 int main(void)
 {
+#ifdef TRACKER_TCALL
+    cnmp=2;
+    gprs_reply="\r\n+CGREG: 0,0\r\nOK\r\n";
+    assert(modem_start()==ESP_OK && !modem_silent());
+    modem_sms_poll(handle);
+    assert(!modem_silent() && power_pulses==0); // No network registration is not a hang.
+    assert(!modem_session_allowed(true));
+    check_assistance();
+    gprs_reply="\r\n+CGREG: 0,1\r\nOK\r\n";
+    assert(modem_session_allowed(false));
+    gprs_reply="\r\n+CGREG: 0,5\r\nOK\r\n";
+    assert(!modem_session_allowed(false) && modem_session_allowed(true));
+    cnmp=38;eps_reply="\r\n+CEREG: 0,5\r\nOK\r\n";
+    assert(!modem_session_allowed(false) && modem_session_allowed(true));
+    cnmp=2;
+    tracker_fix_t fix;
+    ignore_gnss=true;
+    assert(!modem_read_fix(&fix));
+    feed("\r\nOK\r\n");
+    assert(!modem_silent() && power_pulses==0);
+    modem_hung=true;
+    int64_t start=now;
+    modem_sms_poll(handle);
+    assert(modem_silent() && now-start<8000000);
+    assert(modem_recover(2) && power_pulses==2 && !modem_off);
+    assert(!modem_restart_allowed() && !modem_recover(2));
+    assert(power_pulses==2 && !modem_silent());
+    now+=60000000;
+    assert(modem_restart_allowed());
+    modem_off=true;
+    modem_sms_poll(handle);
+    assert(modem_silent());
+    assert(modem_recover(2) && power_pulses==3 && !modem_off);
+    puts("PASS: A7670E late response, no registration, hung and powered-off modem, restart cooldown");
+#else
     assert(modem_start()==ESP_OK);assert(probes==3);
     assert(!data_mode && dtr_hangups==1 && power_pulses==0);
     assert(cnmp==13 && cmnb==3 && network_writes==2);
@@ -147,7 +306,24 @@ int main(void)
     gnss_override="\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,40.0,,1,,0.8,1.8,1.4,,12,8,,,,,\r\nOK\r\n";
     assert(modem_read_fix(&fix) && fix.course==-1);
     gnss_override="\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,4.0,0.0,1,,nan,1.8,1.4,,12,8,,,,,\r\nOK\r\n";
-    assert(!modem_read_fix(&fix));gnss_override=NULL;
+    assert(!modem_read_fix(&fix));
+    modem_diagnostics_t info;
+    modem_diagnostics(&info);assert(!strcmp(info.gnss_state,"invalid"));
+    assert(strstr(logs,"antenna_gpio48_ack=1 enable_ack=1 power=1"));
+    gnss_override="\r\n+CGNSINF: 0,0\r\nOK\r\n";
+    assert(!modem_read_fix(&fix));modem_diagnostics(&info);assert(!strcmp(info.gnss_state,"off"));
+    gnss_override="\r\n+CGNSINF: 1,0,,,,,,,,,,,,,12,0,,,,,\r\nOK\r\n";
+    now+=16000000;
+    assert(!modem_read_fix(&fix));modem_diagnostics(&info);assert(!strcmp(info.gnss_state,"no_fix"));
+    assert(strstr(logs,"run=1 fix=0 view=12 used=0"));
+    modem_gnss_search_finished(false);modem_gnss_search_finished(false);
+    modem_gnss_search_finished(true);
+    modem_gnss_search_finished(false);modem_gnss_search_finished(false);
+    assert(!gnss_stops && gnss_starts==1);
+    modem_gnss_search_finished(false);
+    assert(gnss_stops==1 && gnss_starts==2 && antenna_commands==2 && !power_pulses);
+    gnss_override=NULL;assert(modem_read_fix(&fix));
+    modem_diagnostics(&info);assert(!strcmp(info.gnss_state,"parsed"));
     modem_sms_poll(handle);
     assert(!strcmp(sim_number,"+12025550123"));
     bool sim,sms,registered;modem_state(&sim,&sms,&registered);assert(sim&&sms&&registered);
@@ -185,6 +361,7 @@ int main(void)
     fail_delete=false;ignore_gnss=true;
     unsigned timeouts_before=diagnostics.at_timeouts;
     assert(!modem_read_fix(&fix));modem_diagnostics(&diagnostics);assert(diagnostics.at_timeouts>timeouts_before);
+    assert(!strcmp(diagnostics.last_timeout,"AT+CGNSINF"));
     feed("\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,4.0,0.0,,,,,,,,,,,,\r\nOK\r\n");
     assert(modem_recover(1));modem_save_sleep(&retained,0);assert(retained.sent==before && retained.delete_pending==0);
     assert(modem_recover(2));modem_save_sleep(&retained,0);assert(retained.sent==before && retained.delete_pending==0);
@@ -291,7 +468,12 @@ int main(void)
     assert(!strstr(logs,"claim_0123456789abcdef") && strstr(logs,"text=<redacted>"));
     // ESP32 brownout leaves the modem powered but unresponsive.
     unsigned previous_pulses=power_pulses;modem_hung=true;
+    logs[0]=0;
+    modem_data_end();modem_diagnostics(&diagnostics);
+    assert(diagnostics.hangup_failures==1 && strstr(logs,"No AT response after PPP exit"));
+    assert(!strstr(logs,"Returned to modem commands"));
     assert(modem_start()==ESP_OK && power_pulses==previous_pulses+2 && !modem_off);
     assert(modem_power_off());modem_state(&sim,&sms,&registered);assert(!sim && !sms && !registered);
     puts("PASS: fragmented UART, diagnostics, staged recovery, SMS retention, GNSS, modem clock, LTE and GSM data policy");
+#endif
 }

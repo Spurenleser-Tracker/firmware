@@ -28,11 +28,19 @@ static void add(unsigned seq,const char *type,int stay)
     else n=snprintf(record,sizeof(record),"{\"device\":\"000000000001\",\"boot\":\"00000000000000000000000000000002\",\"seq\":%u,\"type\":\"%s\",\"data\":{\"latitude\":52.3,\"stay_fixes\":%d}}\n",seq,type,stay);
     assert(flash_ring_append(&ring,record,n));
 }
+static unsigned sequence(const upload_batch_t *batch,unsigned index)
+{
+    const char *row=batch->body;
+    while(index--)row+=strlen(row)+1;
+    cJSON *event=cJSON_Parse(row);
+    unsigned seq=cJSON_GetObjectItemCaseSensitive(event,"seq")->valueint;
+    cJSON_Delete(event);
+    return seq;
+}
 static void expect_ids(const upload_batch_t *batch,const unsigned *seqs,unsigned count)
 {
     assert(batch->count==count);
-    for(unsigned i=0;i<count;i++){char suffix[16];snprintf(suffix,sizeof(suffix),":%u",seqs[i]);
-        size_t a=strlen(batch->ids[i]),b=strlen(suffix);assert(a>b && !strcmp(batch->ids[i]+a-b,suffix));}
+    for(unsigned i=0;i<count;i++)assert(sequence(batch,i)==seqs[i]);
 }
 static void stay_test(ring_io_t io)
 {
@@ -54,12 +62,12 @@ static void stay_test(ring_io_t io)
     assert(!upload_queue_read("https://stay.test",&batch));
     // A long stop never splits its held last point from the batch, and nothing is skipped past it.
     for(unsigned i=17;i<60;i++)add(i,i%2?"position":"battery",i%2?(int)(i-15):-1);
-    unsigned sent=0;uint64_t last=0;char last_id[104]="";
+    unsigned sent=0;uint64_t last=0;unsigned last_id=0;
     while(upload_queue_read("https://stay.test",&batch)) {
         assert(batch.count<=UPLOAD_BATCH);sent+=batch.count;last=batch.position;
-        strcpy(last_id,batch.ids[batch.count-1]);assert(upload_queue_ack(&batch));
+        last_id=sequence(&batch,batch.count-1);assert(upload_queue_ack(&batch));
     }
-    assert(last>0 && sent<43 && strstr(last_id,":59"));
+    assert(last>0 && sent<43 && last_id==59);
     for(unsigned i=60;i<64;i++) {
         char record[256];
         int n=snprintf(record,sizeof(record),"{\"device\":\"000000000001\",\"boot\":\"00000000000000000000000000000002\","
@@ -80,18 +88,18 @@ int main(void){
  assert(upload_queue_stats("https://one.test",5,&stats));
  assert(stats.pending_records==5 && stats.pending_bytes>0 && stats.truncated && persisted_cursor==0);
  fail_flash_scan=true;assert(!upload_queue_stats("https://one.test",100,&stats));fail_flash_scan=false;
- assert(upload_queue_read("https://one.test",&next) && !strcmp(first.body,next.body));
- fail_commit=true;assert(!upload_queue_ack(&first));assert(upload_queue_read("https://one.test",&next) && !strcmp(first.body,next.body));
+ assert(upload_queue_read("https://one.test",&next) && first.used==next.used && !memcmp(first.body,next.body,first.used));
+ fail_commit=true;assert(!upload_queue_ack(&first));assert(upload_queue_read("https://one.test",&next) && first.used==next.used && !memcmp(first.body,next.body,first.used));
  fail_commit=false;assert(upload_queue_ack(&first));
  uint64_t saved_cursor=persisted_cursor;
  assert(upload_queue_stats("https://one.test",100,&stats));
  assert(stats.pending_records==24 && stats.pending_bytes>0 && !stats.truncated && persisted_cursor==saved_cursor);
- assert(upload_queue_read("https://one.test",&next) && next.count==16 && strstr(next.ids[0],":17"));
+ assert(upload_queue_read("https://one.test",&next) && next.count==16 && sequence(&next,0)==17);
  scope[0]=0;acknowledged=0;assert(flash_ring_open(&ring,io));
- assert(upload_queue_read("https://one.test",&next) && strstr(next.ids[0],":17"));assert(upload_queue_ack(&next));
- assert(upload_queue_read("https://one.test",&next) && next.count==8 && strstr(next.ids[0],":33"));assert(upload_queue_ack(&next));
+ assert(upload_queue_read("https://one.test",&next) && sequence(&next,0)==17);assert(upload_queue_ack(&next));
+ assert(upload_queue_read("https://one.test",&next) && next.count==8 && sequence(&next,0)==33);assert(upload_queue_ack(&next));
  assert(!upload_queue_read("https://one.test",&next));
- assert(upload_queue_read("https://two.test",&next) && !strcmp(first.body,next.body));
+ assert(upload_queue_read("https://two.test",&next) && first.used==next.used && !memcmp(first.body,next.body,first.used));
  stay_test(io);
  puts("PASS: upload batches, lost acknowledgement, failed cursor commit, reboot resume, server scope");
 }

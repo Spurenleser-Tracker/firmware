@@ -37,6 +37,7 @@ sending the key by SMS. See the [BLE protocol](ble-protocol.md).
 | Command | Access and effect |
 | --- | --- |
 | `HELP`, `STATUS`, `LOC`, `GET CONFIG` | Read access or open commissioning. `LOC` returns the last fix when available. |
+| `GET TIMING` | Read the current profile intervals, including `bat_moving_record` from firmware 0.13.9. |
 | `GET NETWORK`, `GET PHONES` | Administration or open commissioning. The network reply reports APN password presence. |
 | `SET <name> <value> [...]` | Administration or open commissioning, subject to the field rules below. |
 | `OWNER SET <phone> PIN <PIN>` | Legacy commissioning command. The BLE app can supply `KEY <64hex>` too. |
@@ -57,6 +58,7 @@ cannot contain whitespace. Quoting is unavailable.
 ```text
 SET APN example-apn SERVER https://tracker.example.net ROAMING OFF
 SET PHONE2 +12025550124 PHONE3 -
+SET BAT_RECORD 300 BAT_MOVING_RECORD 60 LOW_RECORD 900
 ```
 
 | Fields | Values and rules |
@@ -67,7 +69,8 @@ SET PHONE2 +12025550124 PHONE3 -
 | `BLE_KEY` | 64 hexadecimal characters. |
 | `APN`, `APN_USER`, `APN_PASS` | Carrier settings. Use `-` to clear the username or password. |
 | `SERVER` | HTTPS backend address. |
-| `RECORD_INTERVAL`, `SEND_INTERVAL` | The automatic power policy rejects manual interval changes. |
+| `BAT_RECORD`, `BAT_MOVING_RECORD`, `LOW_RECORD` | Parked, moving and low-charge parked intervals in seconds (60–86400). See [profile settings](runtime.md#power-and-motion) for upload timing and external power. |
+| `RECORD_INTERVAL`, `SEND_INTERVAL` | Automatic power management rejects these legacy commands. |
 
 The old owner loses administrative access after a successful owner change.
 Changing the owner, PIN or trusted numbers revokes temporary SMS sessions.
@@ -135,3 +138,5 @@ STATUS, GET CONFIG, GET NETWORK, GET TIMING and LOC. After provisioning
 use `USB AUTH <pin> <command>` for each request. Five wrong PINs block
 USB authentication for 30 minutes while powered. No authorized USB session
 survives a command. Do not retry a write automatically after a timeout.
+
+USB and BLE `STATUS` report `fix=1` for a saved position less than 120 seconds old. `LOC` still returns the last position and its age after this window.

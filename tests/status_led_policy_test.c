@@ -15,8 +15,8 @@ int main(void)
     expect(&s,150,0,0,10);
     expect(&s,179999,0,0,10);
     expect(&s,180200,0,0,0);
-    assert(power_cycle_action(POWER_SOURCE_BATTERY,false,179999<STATUS_LED_STARTUP_MS,179999000,80)==POWER_CYCLE_WAIT);
-    assert(power_cycle_action(POWER_SOURCE_BATTERY,false,180000<STATUS_LED_STARTUP_MS,180000000,80)==POWER_CYCLE_SLEEP);
+    assert(power_cycle_action(POWER_SOURCE_BATTERY,false,179999<STATUS_LED_STARTUP_MS,179999000,power_interval(POWER_SOURCE_BATTERY,80))==POWER_CYCLE_WAIT);
+    assert(power_cycle_action(POWER_SOURCE_BATTERY,false,180000<STATUS_LED_STARTUP_MS,180000000,power_interval(POWER_SOURCE_BATTERY,80))==POWER_CYCLE_SLEEP);
     s.cold_start=false;
     expect(&s,200,0,0,0);
     expect(&s,3000,0,0,10);

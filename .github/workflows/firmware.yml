@@ -22,16 +22,29 @@ jobs:
         run: |
           . /opt/esp/idf/export.sh
           idf.py build
+          mkdir -p build/tcall
+          printf '%s\n' CONFIG_TRACKER_USB_POSITION_LOG=n CONFIG_TRACKER_SERIAL_LIVE=y > build/tcall/sdkconfig
+          idf.py -B build/tcall -DTRACKER_TCALL=ON -DSDKCONFIG="$PWD/build/tcall/sdkconfig" \
+            -DSDKCONFIG_DEFAULTS=sdkconfig.tcall build
+          grep -qx 'CONFIG_TRACKER_SERIAL_LIVE=y' build/tcall/sdkconfig
+          if grep -q '^CONFIG_TRACKER_USB_POSITION_LOG=y' sdkconfig build/tcall/sdkconfig; then
+            echo "USB position logging must be off in public builds"
+            exit 1
+          fi
       - name: Install host test dependencies
         run: apt-get update && apt-get install -y --no-install-recommends libssl-dev
       - name: Run host tests
         run: |
+          . /opt/esp/idf/export.sh
           bash tests/run.sh
       - name: Test artifact packaging
         run: python3 -m unittest discover -s tools -p 'test_package_firmware.py'
-      - name: Package firmware
+      - name: Package T-SIM7000G
         id: package
-        run: python3 tools/package_firmware.py
+        run: python3 tools/package_firmware.py --board tsim
+      - name: Package T-Call A7670E V1.0
+        id: tcall
+        run: python3 tools/package_firmware.py --board tcall
       - name: Upload firmware and checksums
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -40,18 +53,30 @@ jobs:
           path: build/artifact/
           if-no-files-found: error
           retention-days: 30
-      - name: Summarize firmware
+      - name: Upload T-Call firmware and checksums
+        id: upload_tcall
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.tcall.outputs.name }}-attempt-${{ github.run_attempt }}
+          path: build/tcall/artifact/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Check both bundles and stage the installer files
         env:
-          ARTIFACT_NAME: ${{ steps.package.outputs.name }}
-          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          TSIM_URL: ${{ steps.upload.outputs.artifact-url }}
+          TCALL_URL: ${{ steps.upload_tcall.outputs.artifact-url }}
         run: |
-          printf '### USB firmware\n\n[Download %s](%s)\n\nVerify with `sha256sum -c SHA256SUMS`.\n' \
-            "$ARTIFACT_NAME" "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          (cd build/artifact && sha256sum -c SHA256SUMS)
+          (cd build/tcall/artifact && sha256sum -c SHA256SUMS)
+          cp -R build/artifact build/pages
+          cp -R build/tcall/artifact build/pages/tcall
+          printf '### USB firmware\n\n[T-SIM7000G](%s) · [T-Call A7670E V1.0](%s)\n' \
+            "$TSIM_URL" "$TCALL_URL" >> "$GITHUB_STEP_SUMMARY"
       - name: Prepare firmware for Pages
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: build/artifact/
+          path: build/pages/
   publish:
     needs: firmware
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

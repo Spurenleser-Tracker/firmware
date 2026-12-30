@@ -1,5 +1,12 @@
 #include "retry_policy.h"
 
+bool retry_after_recovery(retry_policy_t *state,uint64_t now_us)
+{
+    if(!state->link_failures || state->fast_retry_used)return false;
+    state->fast_retry_used=true;
+    state->next_us=now_us+5000000;
+    return true;
+}
 bool retry_due(const retry_policy_t *state,uint64_t now_us) {return now_us>=state->next_us;}
 unsigned retry_failed(retry_policy_t *state,uint64_t now_us,unsigned normal_seconds,bool link_failure)
 {
@@ -14,7 +21,7 @@ unsigned retry_failed(retry_policy_t *state,uint64_t now_us,unsigned normal_seco
 }
 void retry_succeeded(retry_policy_t *state,uint64_t now_us,unsigned normal_seconds)
 {
-    state->failures=0;state->link_failures=0;
+    state->failures=0;state->link_failures=0;state->fast_retry_used=false;
     state->next_us=now_us+(uint64_t)normal_seconds*1000000;
 }
 unsigned retry_recovery_stage(const retry_policy_t *state)

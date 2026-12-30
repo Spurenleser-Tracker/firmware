@@ -19,5 +19,16 @@ int main(void)
     assert(retry_after_sleep(&state,now,1800000000)==0);
     assert(retry_after_sleep(&state,state.next_us+1,1)==0);
     retry_succeeded(&state,0,120);assert(retry_after_sleep(&state,20000000,300000000)==0);
+    retry_succeeded(&state,0,30);
+    assert(!retry_after_recovery(&state,0));
+    assert(retry_failed(&state,895000000,30,true)==120);
+    assert(retry_failed(&state,1019000000,30,true)==240);
+    assert(retry_failed(&state,1261000000,30,true)==480);
+    assert(retry_after_recovery(&state,1286000000));
+    assert(!retry_due(&state,1290999999) && retry_due(&state,1291000000));
+    assert(retry_failed(&state,1291000000,30,true)==960);
+    assert(!retry_after_recovery(&state,1292000000) && !retry_due(&state,1297000000));
+    retry_succeeded(&state,0,30);
+    assert(!state.fast_retry_used);
     puts("PASS: retry backoff, cap, server/link distinction, success reset and deep-sleep deadline");
 }

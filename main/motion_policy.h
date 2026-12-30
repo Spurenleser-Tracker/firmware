@@ -11,6 +11,7 @@ typedef enum {
 typedef struct {
     motion_state_t state;
     bool have_point;
+    bool rapid_probe;
     uint64_t last_time_us;
     double last_latitude;
     double last_longitude;
@@ -28,6 +29,16 @@ typedef struct {
 #endif
 } motion_tracker_t;
 
+typedef struct {
+    bool have_fix;
+    double latitude;
+    double longitude;
+    unsigned moving_cycles;
+} battery_motion_t;
+
+void battery_motion_observe(battery_motion_t *motion, bool valid, double latitude, double longitude, double speed_kmh);
+
+double motion_distance_m(double lat1, double lon1, double lat2, double lon2);
 void motion_reset(motion_tracker_t *tracker);
 motion_state_t motion_observe(motion_tracker_t *tracker, uint64_t now_us, bool valid,
                               double latitude, double longitude, double speed_kmh);
