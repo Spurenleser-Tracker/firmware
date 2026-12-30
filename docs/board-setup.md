@@ -10,7 +10,10 @@ Check the V1.0 silkscreen before connecting. V1.1 uses different GPIOs.
 TX26, RX25, DTR14, PWRKEY4, LED12. External power only. No deep sleep,
 microSD or battery ADC. The local profile prints coordinates over USB.
 The modem stays in automatic LTE/GSM mode for SMS and PPP. The A7670E
-uses CGNSSINFO, GNSS mode 3 and local hot start. No automatic A-GPS requests.
+uses CGNSSINFO, GNSS mode 3 and local hot start. From 0.16.1 the configured
+T-Call also requests [A-GPS assistance](runtime.md#t-call-a-gps) over the
+SIM after a minute without a 3D fix. This can use metered data and expose
+device identifiers or approximate location to the modem's external service.
 
 The board ID is `lilygo_t_call_a7670_v1_0`, layout `tcall_ota_4m_v1`.
 The two OTA slots are 1280 KiB each. For first conversion, back up all
@@ -21,7 +24,11 @@ tested unit app0 is active. Only write the bootloader at 0x1000, partition
 table at 0x8000 and spurtrak_tcall_a7670_v10.bin at 0x10000 for that case.
 Preserve NVS, OTA selection and app1. A later OTA can replace app1.
 Use the same owner and cloud onboarding steps below with fresh credentials.
-The SIM7000G installer and binary are incompatible.
+For a blank board or a tracker already using `tcall_ota_4m_v1`, open the
+[T-Call USB installer](https://spurenleser-tracker.github.io/spurenleser/install/?board=tcall).
+The public T-Call build disables USB position logging and sets
+`CONFIG_TRACKER_SERIAL_LIVE=y` to disconnect PPP before GNSS polling.
+The local defaults enable logging and use CMUX in Live mode.
 
 ## T-SIM7000G hardware
 
@@ -40,6 +47,16 @@ SIM PIN. Check coverage, roaming and the carrier APN before field use.
 | microSD over SPI | MOSI GPIO15, MISO GPIO2, CLK GPIO14, CS GPIO13 |
 | Battery divider | GPIO35, ADC1 channel 7 |
 | USB console | UART0, 115200 baud |
+
+On SIM7000G, firmware 0.15.2 logs the GPIO48 command acknowledgement and
+the receiver power query at startup. The acknowledgement does not measure
+antenna voltage. During polling, USB reports run and fix flags, satellites
+in view and satellites used approximately every 15 seconds. A value of
+`-1` means the modem omitted the field or returned an invalid value.
+After three consecutive unsuccessful 120-second searches in one wake
+period, the tracker cycles GNSS power and reissues the antenna enable
+command. A successful search clears the counter. This recovery leaves
+the cellular modem running.
 
 For private GPS testing, enable `CONFIG_TRACKER_USB_POSITION_LOG` in
 `idf.py menuconfig`. At 115200 baud the console prints each fresh fix
@@ -131,7 +148,7 @@ flash backups outside Git with private file permissions.
 ## CI artifacts and browser installation
 
 The **Firmware** GitHub Actions workflow builds and tests every push, pull request
-and manual run. Successful runs retain a downloadable bundle for 30 days. Its
+and manual run. Successful runs retain one bundle per board for 30 days. Each
 name includes the board ID, firmware version, source commit and run attempt.
 Unzip it and run `sha256sum -c SHA256SUMS` to verify its contents.
 
@@ -142,34 +159,40 @@ headers, and rejects an unexpected partition table. It copies only these public
 images. Device tokens, NVS images, backups and private signing keys are excluded.
 These are USB installation files, not a signed OTA publication.
 
-The latest successful `main` build publishes the bundle at
-`https://spurenleser-tracker.github.io/firmware/`. Enable GitHub Actions as
-the deployment source in that repository's **Settings → Pages** once before
-the first publication. Other branches and pull requests cannot deploy it.
-The landing site's [USB installer](https://spurenleser-tracker.github.io/spurenleser/install/)
-reads this publication, so it follows tested `main` builds automatically.
+After a successful `main` build, the workflow publishes both boards together.
+Each directory contains both manifests and the images they reference.
+
+| USB installer | Firmware directory | Layout | App partition | OTA selection |
+| --- | --- | --- | --- | --- |
+| [T-SIM7000G PCB 20200415](https://spurenleser-tracker.github.io/spurenleser/install/?board=tsim) | `/firmware/` | `tracker_ota_v1` | `factory` at `0x10000` | `0x510000` |
+| [T-Call A7670E V1.0 H700](https://spurenleser-tracker.github.io/spurenleser/install/?board=tcall) | `/firmware/tcall/` | `tcall_ota_4m_v1` | `app0` at `0x10000` | `0xE000` |
 
 The installer requires a desktop browser with Web Serial, such as Chrome or
 Edge, an HTTPS connection and a USB data cable. Close serial monitors and remove
-the microSD card before connecting. Confirm the printed board revision yourself:
-an ESP32 chip ID does not distinguish different ESP32 boards.
+the microSD card from the T-SIM7000G before connecting. Check the printed
+revision. The installer checks the chip and flash size, but cannot distinguish
+T-Call V1.0 from V1.1 by those values.
 
-For an existing tracker, `manifest.json` writes only the factory application and
+For an existing tracker, `manifest.json` writes only the initial application and
 OTA selection data. The installer first compares the device's partition table
-with the expected `tracker_ota_v1` table and checks the images' SHA-256 hashes.
+with the selected board's table and checks the images' SHA-256 hashes.
 It does not erase the entire flash or write NVS and telemetry partitions.
-An incompatible layout requires the manual bootstrap procedure linked above.
+An incompatible layout requires the manual conversion described for that board.
 
 For a clean supported board, `manifest-install.json` also writes the bootloader
-and partition table. Configure the owner and network after flashing; firmware 0.12.0+ registers automatically.
+and partition table. The installer accepts a blank or matching partition table.
+For a board with factory firmware and a different partition table, back up
+the flash and review the conversion steps first. Configure the owner and
+network after flashing. Firmware 0.12.0+ registers automatically.
 Never merge these images into one padded binary: padding would overwrite the
 settings and journal between the application and OTA selection partitions.
 
-To prepare the same bundle locally after `idf.py build`:
+After building both targets with the commands above, test and package them locally.
 
 ```sh
 python3 -m unittest discover -s tools -p 'test_package_firmware.py'
-python3 tools/package_firmware.py --output /tmp/spurenleser-usb-bundle
+python3 tools/package_firmware.py --board tsim --output /tmp/spurenleser-usb-bundle
+python3 tools/package_firmware.py --board tcall --output /tmp/spurenleser-usb-bundle/tcall
 ```
 
 Use an empty output directory. The script records the checked-out Git commit;

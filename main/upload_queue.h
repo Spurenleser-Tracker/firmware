@@ -6,7 +6,7 @@
 #define UPLOAD_BATCH 16
 typedef struct {
     char body[UPLOAD_BODY_SIZE];
-    char ids[UPLOAD_BATCH][104];
+    size_t used;
     unsigned count;
     uint64_t position;
     long offset;

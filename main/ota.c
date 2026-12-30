@@ -1,4 +1,5 @@
 #include "status_led.h"
+#include "device_tls.h"
 #include "ota.h"
 #include "battery.h"
 #include "cellular.h"
@@ -317,6 +318,7 @@ bool ota_check(const tracker_config_t *config,const char *authorization,bool ext
     char url[256];size_t end=strlen(server);while(end && server[end-1]=='/')end--;
     snprintf(url,sizeof(url),"%.*s/v1/device/firmware/check",(int)end,server);
     if(!operation_start(45000000)){free(body);nvs_close(cache);return true;}
+    device_tls_close();
     last_manifest_attempt=time(NULL);
     ESP_LOGI("ota","Checking update; current release=%u",TRACKER_FIRMWARE_RELEASE);
     int64_t started=esp_timer_get_time();

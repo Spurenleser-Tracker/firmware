@@ -52,6 +52,14 @@ void tracker_config_upgrade(const tracker_config_v3_t *old, tracker_config_t *c)
     c->timing = (power_timing_t)POWER_TIMING_DEFAULTS;
 }
 
+void tracker_config_upgrade_v4(tracker_config_t *config)
+{
+    config->version = TRACKER_VERSION;
+    config->timing.bat_moving_record = ((power_timing_t)POWER_TIMING_DEFAULTS).bat_moving_record;
+    // The server needs a fresh snapshot even when the previous revision was acknowledged.
+    if (config->revision < UINT32_MAX) ++config->revision;
+}
+
 bool tracker_config_valid(const tracker_config_t *c)
 {
     if (c->version != TRACKER_VERSION || c->bluetooth > 1 || c->roaming > 1 ||
@@ -122,7 +130,7 @@ static void set_batch(tracker_t *t,tracker_origin_t o,char **args,unsigned n,cha
 {
     static const char *names[]={"OWNER","PIN","BT","BLE_KEY","RECORD_INTERVAL","SEND_INTERVAL",
         "APN","APN_USER","APN_PASS","SERVER","ROAMING","PHONE2","PHONE3","PHONE4","PHONE5",
-        "EXT_RECORD","EXT_MOVING_RECORD","EXT_SEND","BAT_RECORD","BAT_SEND_EVERY","LOW_RECORD","LOW_SEND_EVERY","LOW_BATTERY"};
+        "EXT_RECORD","EXT_MOVING_RECORD","EXT_SEND","BAT_RECORD","BAT_SEND_EVERY","LOW_RECORD","LOW_SEND_EVERY","LOW_BATTERY","BAT_MOVING_RECORD"};
     if(n<3 || !(n&1)) {set_error(o,reply,cap,"PAIRS_REQUIRED","SET параметр значение");return;}
     tracker_config_t next=t->config;
     bool setup=!next.phones[0][0];
@@ -166,7 +174,7 @@ static void set_batch(tracker_t *t,tracker_origin_t o,char **args,unsigned n,cha
         default: {
             uint32_t *timing[]={&next.timing.ext_record,&next.timing.ext_moving_record,&next.timing.ext_send,
                 &next.timing.bat_record,&next.timing.bat_send_every,&next.timing.low_record,
-                &next.timing.low_send_every,&next.timing.low_battery};
+                &next.timing.low_send_every,&next.timing.low_battery,&next.timing.bat_moving_record};
             valid=number(value,timing[field-15]);
             break;
         }
@@ -296,7 +304,8 @@ void tracker_command(tracker_t *t, tracker_origin_t o, uint64_t now,
         }
         snprintf(reply, cap, "OK setup=%u rev=%lu bt=%u sim=%u sms=%u net=%u sd=%u flash=%u fix=%u",
                  setup, (unsigned long)t->config.revision, t->config.bluetooth,
-                 t->sim_ready, t->sms_ready, t->registered, t->sd_ready, t->flash_ready, t->fix_valid);
+                 t->sim_ready, t->sms_ready, t->registered, t->sd_ready, t->flash_ready,
+                 t->fix_valid && now>=t->fix_at && now-t->fix_at<120);
         if(t->automatic_power)snprintf(reply+strlen(reply),cap>strlen(reply)?cap-strlen(reply):0,
             " battery_mv=%d battery_percent=%d cycle=%u power=auto external_power=%u",t->battery_mv,t->battery_percent,t->cycle_seconds,t->external_power);
         return;
@@ -337,10 +346,10 @@ void tracker_command(tracker_t *t, tracker_origin_t o, uint64_t now,
     if (!strcasecmp(args[0], "GET") && n == 2 && !strcasecmp(args[1], "TIMING")) {
         const power_timing_t *g = &t->config.timing;
         snprintf(reply, cap, "OK ext_record=%lu ext_moving_record=%lu ext_send=%lu bat_record=%lu bat_send_every=%lu "
-                 "low_record=%lu low_send_every=%lu low_battery=%lu",
+                 "low_record=%lu low_send_every=%lu low_battery=%lu bat_moving_record=%lu",
                  (unsigned long)g->ext_record, (unsigned long)g->ext_moving_record, (unsigned long)g->ext_send,
                  (unsigned long)g->bat_record, (unsigned long)g->bat_send_every, (unsigned long)g->low_record,
-                 (unsigned long)g->low_send_every, (unsigned long)g->low_battery);
+                 (unsigned long)g->low_send_every, (unsigned long)g->low_battery, (unsigned long)g->bat_moving_record);
         return;
     }
     if (!admin) { snprintf(reply, cap, "ERR FORBIDDEN"); return; }

@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "power_policy.h"
-#define TRACKER_VERSION 4
+#define TRACKER_VERSION 5
 #define TRACKER_PHONES 5
 #define TRACKER_GUESTS 8
 #define TRACKER_PHONE_SIZE 17
@@ -32,6 +32,9 @@ typedef struct {
     TRACKER_CONFIG_V3_FIELDS
     power_timing_t timing;
 } tracker_config_t;
+
+// Version 4 ended immediately before the moving battery interval.
+#define TRACKER_CONFIG_V4_SIZE offsetof(tracker_config_t, timing.bat_moving_record)
 
 typedef enum { CHANNEL_SMS, CHANNEL_BLE, CHANNEL_SERVER, CHANNEL_USB } tracker_channel_t;
 typedef struct {
@@ -72,6 +75,7 @@ typedef struct {
 } tracker_t;
 
 void tracker_defaults(tracker_config_t *config);
+void tracker_config_upgrade_v4(tracker_config_t *config);
 bool tracker_config_valid(const tracker_config_t *config);
 void tracker_config_upgrade(const tracker_config_v3_t *old, tracker_config_t *config);
 void tracker_command(tracker_t *tracker, tracker_origin_t origin, uint64_t now_seconds,

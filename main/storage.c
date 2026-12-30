@@ -32,6 +32,7 @@ esp_err_t config_load(tracker_config_t *config)
             memset(config->apn_pass, 0, sizeof(config->apn_pass));
         }
         config->version = TRACKER_VERSION;
+        config->timing = (power_timing_t)POWER_TIMING_DEFAULTS;
         esp_fill_random(config->ble_key, sizeof(config->ble_key));
         if (!tracker_config_valid(config)) return ESP_ERR_INVALID_STATE;
         return config_save(config) ? ESP_OK : ESP_FAIL;
@@ -40,6 +41,11 @@ esp_err_t config_load(tracker_config_t *config)
         tracker_config_v3_t old;
         memcpy(&old, config, sizeof(old));
         tracker_config_upgrade(&old, config);
+        if (!tracker_config_valid(config)) return ESP_ERR_INVALID_STATE;
+        return config_save(config) ? ESP_OK : ESP_FAIL;
+    }
+    if (config->version == 4 && size == TRACKER_CONFIG_V4_SIZE) {
+        tracker_config_upgrade_v4(config);
         if (!tracker_config_valid(config)) return ESP_ERR_INVALID_STATE;
         return config_save(config) ? ESP_OK : ESP_FAIL;
     }

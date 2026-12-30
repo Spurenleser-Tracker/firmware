@@ -17,7 +17,35 @@ static motion_state_t observe_ms(motion_tracker_t *tracker, uint64_t millisecond
 
 int main(void)
 {
+    battery_motion_t battery = {0};
+    battery_motion_observe(&battery, true, 52, 21, 0);
+    battery_motion_observe(&battery, true, 52.0005, 21, 13.33);
+    battery_motion_observe(&battery, true, 52.0027, 21, 2.96);
+    assert(!battery.moving_cycles);
+    battery_motion_observe(&battery, true, 52.01, 21, 32.41);
+    assert(battery.moving_cycles == 2);
+    battery_motion_observe(&battery, true, 52.01, 21, 0);
+    assert(battery.moving_cycles == 1);
+    battery_motion_observe(&battery, true, 52.012, 21, 0);
+    assert(battery.moving_cycles == 2);
+    battery_motion_observe(&battery, false, 0, 0, 0);
+    assert(battery.moving_cycles == 1);
+    battery_motion_observe(&battery, true, 52.012, 21, 0);
+    assert(!battery.moving_cycles);
+    battery_motion_observe(&battery, true, 52.013, 21, 6);
+    assert(battery.moving_cycles == 2);
+    battery_motion_observe(&battery, false, 0, 0, 0);
+    battery_motion_observe(&battery, false, 0, 0, 0);
+    assert(!battery.moving_cycles);
+
     motion_tracker_t tracker;
+    motion_reset(&tracker);
+    tracker.rapid_probe = true;
+    observe(&tracker, 0, 0, 0);
+    assert(observe(&tracker, 5, 6, 12) == MOTION_UNKNOWN);
+    assert(observe(&tracker, 10, 32, 16) == MOTION_UNKNOWN);
+    assert(observe(&tracker, 15, 58, 18) == MOTION_MOVING);
+
     motion_reset(&tracker);
     assert(motion_observe(&tracker, 0, true, 52, 21, 0) == MOTION_UNKNOWN);
     assert(observe(&tracker, 30, 0, 0) == MOTION_UNKNOWN);

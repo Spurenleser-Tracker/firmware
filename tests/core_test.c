@@ -42,10 +42,13 @@ static void timing_test(void)
     tracker_t t=fresh();saves=0;
     sms(&t,owner,1,"SET PIN 24681357 OWNER +12025550123");
     sms(&t,owner,2,"GET TIMING");
-    assert(!strcmp(reply,"OK ext_record=30 ext_moving_record=10 ext_send=600 bat_record=300 bat_send_every=4 low_record=900 low_send_every=4 low_battery=50"));
+    assert(!strcmp(reply,"OK ext_record=30 ext_moving_record=10 ext_send=600 bat_record=300 bat_send_every=4 low_record=900 low_send_every=4 low_battery=50 bat_moving_record=60"));
     sms(&t,owner,3,"SET EXT_RECORD 30 EXT_MOVING_RECORD 5 EXT_SEND 120 BAT_RECORD 60 BAT_SEND_EVERY 2 LOW_RECORD 300 LOW_SEND_EVERY 1 LOW_BATTERY 40");
     assert(saves==2 && t.config.timing.ext_moving_record==5 && t.config.timing.low_battery==40 && t.config.timing.bat_send_every==2);
-    sms(&t,owner,4,"GET TIMING");assert(strstr(reply,"bat_record=60") && strstr(reply,"low_battery=40"));
+    assert(t.config.timing.bat_moving_record==60);
+    sms(&t,owner,4,"SET BAT_MOVING_RECORD 120");
+    assert(t.config.timing.bat_moving_record==120);
+    sms(&t,owner,5,"GET TIMING");assert(strstr(reply,"bat_moving_record=120"));assert(strstr(reply,"bat_record=60") && strstr(reply,"low_battery=40"));
 }
 
 static void batch_test(void)
@@ -63,6 +66,7 @@ static void batch_test(void)
         "SET EXT_SEND 29",
         "SET BAT_SEND_EVERY 97",
         "SET LOW_BATTERY 0",
+        "SET BAT_RECORD 600 BAT_MOVING_RECORD 59",
         "SET PHONE2 +12025550123",
         "SET PHONE2 +12025550124 PHONE3 +12025550124",
         "SET"
@@ -166,6 +170,11 @@ int main(void)
     assert(strstr(reply,"https://maps.google.com/?q=52.000000,21.000000"));
     tracker_command(&rebooted,(tracker_origin_t){CHANNEL_BLE,NULL,true},1810,"STATUS",reply,sizeof(reply));
     assert(strstr(reply,"OK setup=0") && !strstr(reply,"Трекер"));
+    assert(strstr(reply,"fix=1"));
+    tracker_command(&rebooted,(tracker_origin_t){CHANNEL_BLE,NULL,true},1920,"STATUS",reply,sizeof(reply));
+    assert(strstr(reply,"fix=0"));
+    tracker_command(&rebooted,(tracker_origin_t){CHANNEL_BLE,NULL,true},1920,"LOC",reply,sizeof(reply));
+    assert(strstr(reply,"age=120"));
     sms(&rebooted, visitor, 1810, "AUTH 24681357");
     sms(&rebooted, visitor, 1810, "GET BLEKEY"); assert(strstr(reply,"FORBIDDEN"));
     sms(&rebooted, owner, 1810, "SET APN_USER internet"); assert(strstr(reply,"Настройки сохранены"));

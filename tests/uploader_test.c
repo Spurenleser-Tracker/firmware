@@ -10,13 +10,18 @@ void status_led_acknowledged(void) {led_acknowledgements++;}
 #include "nvs.h"
 #include "ota.h"
 #include "runtime.h"
-#include "upload_queue.h"
+#include "telemetry.h"
+#include "device_tls.h"
+#include "energy_policy.h"
+#include "telemetry.pb-c.h"
+#include <openssl/sha.h>
 #include "uploader.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
+static Spur__EnergyPlan *energy;
 static bool automatic_cloud,claimed_cloud,confirmed_cloud;
 bool cloud_token(char *out,unsigned capacity) {assert(capacity>=128);strcpy(out,"token");return true;}
 bool cloud_automatic(void) {return automatic_cloud;}
@@ -32,10 +37,10 @@ esp_err_t esp_read_mac(uint8_t *mac,int type) {(void)type;memset(mac,0x12,6);ret
 #define COMMAND_JSON "{\"id\":\"" COMMAND_ID "\",\"text\":\"VERSION\"}"
 #define RESULT_JSON "{\"result\":\"OK\"}"
 #define TELEMETRY "/v1/telemetry"
-#define BODY_1 "{\"events\":[{\"id\":\"event-1\"}]}"
-#define BODY_2 "{\"events\":[{\"id\":\"event-2\"}]}"
-#define ACK_1 "{\"accepted\":[\"event-1\"]}"
-#define ACK_2 "{\"accepted\":[\"event-2\"]}"
+#define BODY(seq) "{\"v\":1,\"device\":\"000000000001\",\"boot\":\"00000000000000000000000000000002\",\"seq\":" seq ",\"uptime_ms\":0,\"utc\":null,\"source\":\"device\",\"type\":\"boot\",\"data\":{}}"
+#define BODY_1 BODY("1")
+#define BODY_2 BODY("2")
+static char ACK_1[32],ACK_2[32];
 
 typedef struct {
     unsigned connection;
@@ -110,7 +115,7 @@ bool upload_queue_read(const char *server,upload_batch_t *batch)
     batch->count=1;
     batch->position=removed;
     strcpy(batch->body,removed==0?BODY_1:BODY_2);
-    strcpy(batch->ids[0],removed==0?"event-1":"event-2");
+    batch->used=strlen(batch->body)+1;
     return true;
 }
 
@@ -122,16 +127,63 @@ bool upload_queue_ack(const upload_batch_t *batch)
     return persist_ok;
 }
 
-esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *options)
+void device_tls_close(void) {}
+
+int device_tls_transfer(const char *server,const uint8_t *frame,size_t size,uint8_t *response,size_t capacity)
 {
-    assert(connected && !http.initialized && request_index<request_count);
+    assert(connected && !http.initialized && !strcmp(server,SERVER));
+    assert(size>=2 && size==2u+256u*frame[0]+frame[1]);
+    Spur__Request *message=spur__request__unpack(NULL,size-2,frame+2);
+    assert(message && message->version==1 && !strcmp(message->token,"token"));
+    assert(request_index<request_count);
     const request_t *request=&requests[request_index++];
     assert(request->connection==connections);
-    assert(!strncmp(options->url,SERVER,strlen(SERVER)));
-    assert(!strcmp(options->url+strlen(SERVER),request->path));
-    assert(options->method==(request->body?HTTP_METHOD_POST:HTTP_METHOD_GET));
-    http=(struct fake_http_client){.request=request,.receive=options->event_handler,
-        .user_data=options->user_data,.initialized=true};
+    Spur__Reply reply=SPUR__REPLY__INIT;
+    Spur__Command command=SPUR__COMMAND__INIT;
+    reply.status=request->status;
+    if(message->poll) {
+        assert(message->energy_mode && !strcmp(message->energy_mode,energy_mode()));
+        reply.energy=energy;
+    } else assert(!message->energy_mode);
+    if(!strcmp(request->path,TELEMETRY)) {
+        assert(message->body_case==SPUR__REQUEST__BODY_BATCH);
+        Spur__Batch *decoded=spur__batch__unpack(NULL,message->batch.len,message->batch.data);
+        unsigned seq=!strcmp(request->body,BODY_1)?1:2;
+        assert(decoded && decoded->n_events==1 && decoded->events[0]->seq==seq);
+        assert(message->poll==(seq==1 || connections==2));
+        SHA256(message->batch.data,message->batch.len,(unsigned char *)(seq==1?ACK_1:ACK_2));
+        spur__batch__free_unpacked(decoded,NULL);
+        if(request->response==ACK_1 || request->response==ACK_2) {
+            reply.has_digest=true;
+            reply.digest.len=32;
+            reply.digest.data=(uint8_t *)request->response;
+        }
+    } else if(!strcmp(request->path,POLL)) {
+        assert(message->poll && message->body_case==SPUR__REQUEST__BODY__NOT_SET);
+        if(request->response) {
+            command.id=COMMAND_ID;
+            command.text="VERSION";
+            reply.command=&command;
+        }
+    } else {
+        assert(!strcmp(request->path,COMMAND_RESULT) && !message->poll);
+        assert(message->body_case==SPUR__REQUEST__BODY_RESULT);
+        assert(!strcmp(message->result->id,COMMAND_ID) && !strcmp(message->result->text,"OK"));
+    }
+    spur__request__free_unpacked(message,NULL);
+    if(request->result!=ESP_OK)return -1;
+    assert(spur__reply__get_packed_size(&reply)<=capacity);
+    return spur__reply__pack(&reply,response);
+}
+
+esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *options)
+{
+    assert(connected && !http.initialized);
+    assert(!request_index || requests[request_index-1].connection!=connections);
+    http=(struct fake_http_client){.receive=options->event_handler,.user_data=options->user_data,.initialized=true};
+    assert(request_index<request_count && options->method==HTTP_METHOD_POST);
+    http.request=&requests[request_index++];
+    assert(!strcmp(options->url,SERVER "/v1/device/register"));
     return &http;
 }
 
@@ -276,10 +328,39 @@ void test_log(const char *tag,const char *format,...)
     (void)format;
 }
 
+static void energy_poll(void)
+{
+    const request_t poll[]={{1,POLL,NULL,ESP_OK,200,NULL}};
+    const request_t legacy[]={{1,POLL,NULL,ESP_OK,204,NULL}};
+    const request_t batched[]={{1,TELEMETRY,BODY_1,ESP_OK,200,ACK_1},{1,TELEMETRY,BODY_2,ESP_OK,200,ACK_2}};
+    Spur__EnergyPlan plan=SPUR__ENERGY_PLAN__INIT;
+    plan.guard=true;
+    plan.has_live_seconds=true;
+    plan.live_seconds=600;
+    energy=&plan;
+    reset(poll,1,0);
+    check(uploader_run(&config),UPLOAD_SUCCESS,0,0,1,1,1);
+    assert(energy_enabled());
+    energy_timing((power_timing_t)POWER_TIMING_DEFAULTS,POWER_SOURCE_EXTERNAL,-1,false);
+    assert(!strcmp(energy_mode(),"live"));
+    plan.live_seconds=0;
+    reset(batched,2,2);
+    check(uploader_run(&config),UPLOAD_SUCCESS,200,2,1,1,1);
+    energy_timing((power_timing_t)POWER_TIMING_DEFAULTS,POWER_SOURCE_EXTERNAL,-1,false);
+    assert(!strcmp(energy_mode(),"guard"));
+    plan.live_seconds=901;
+    reset(poll,1,0);
+    assert(uploader_run(&config).kind!=UPLOAD_SUCCESS);
+    assert(energy_enabled());
+    energy=NULL;
+    reset(legacy,1,0);
+    check(uploader_run(&config),UPLOAD_SUCCESS,0,0,1,1,1);
+    assert(!energy_enabled());
+}
+
 static void connect_fallback(void)
 {
     const request_t script[]={
-        {2,POLL,NULL,ESP_OK,204,NULL},
         {2,TELEMETRY,BODY_1,ESP_OK,200,ACK_1},
     };
     reset(script,COUNT(script),1);
@@ -292,10 +373,9 @@ static void commands_fallback(void)
     const request_t script[]={
         {1,POLL,NULL,ESP_FAIL,0,NULL},
         {2,POLL,NULL,ESP_OK,204,NULL},
-        {2,TELEMETRY,BODY_1,ESP_OK,200,ACK_1},
     };
-    reset(script,COUNT(script),1);
-    check(uploader_run(&config),UPLOAD_SUCCESS,200,1,2,2,1);
+    reset(script,COUNT(script),0);
+    check(uploader_run(&config),UPLOAD_SUCCESS,0,0,2,2,1);
 }
 
 static void command_result_retries_without_reexecuting(void)
@@ -314,9 +394,7 @@ static void command_result_retries_without_reexecuting(void)
 static void telemetry_fallback(void)
 {
     const request_t script[]={
-        {1,POLL,NULL,ESP_OK,204,NULL},
         {1,TELEMETRY,BODY_1,ESP_FAIL,0,NULL},
-        {2,POLL,NULL,ESP_OK,204,NULL},
         {2,TELEMETRY,BODY_1,ESP_OK,200,ACK_1},
     };
     reset(script,COUNT(script),1);
@@ -328,7 +406,6 @@ static void telemetry_rejected(esp_err_t result,int status,const char *response,
                                upload_result_kind_t kind,int report_status)
 {
     const request_t script[]={
-        {1,POLL,NULL,ESP_OK,204,NULL},
         {1,TELEMETRY,BODY_1,result,status,response},
     };
     reset(script,COUNT(script),1);
@@ -340,7 +417,6 @@ static void telemetry_rejected(esp_err_t result,int status,const char *response,
 static void ota_failure_preserves_acknowledgements(void)
 {
     const request_t script[]={
-        {1,POLL,NULL,ESP_OK,204,NULL},
         {1,TELEMETRY,BODY_1,ESP_OK,200,ACK_1},
         {1,TELEMETRY,BODY_2,ESP_OK,200,ACK_2},
     };
@@ -353,10 +429,8 @@ static void ota_failure_preserves_acknowledgements(void)
 static void both_attempts_fail(void)
 {
     const request_t script[]={
-        {1,POLL,NULL,ESP_OK,204,NULL},
         {1,TELEMETRY,BODY_1,ESP_OK,200,ACK_1},
         {1,TELEMETRY,BODY_2,ESP_FAIL,0,NULL},
-        {2,POLL,NULL,ESP_OK,204,NULL},
         {2,TELEMETRY,BODY_2,ESP_FAIL,0,NULL},
     };
     reset(script,COUNT(script),2);
@@ -377,24 +451,21 @@ int main(void)
     check(uploader_run(&config),UPLOAD_HTTP_FAILED,200,0,1,1,0);assert(!confirmed_cloud);
     const request_t linked[]={
         {1,"/v1/device/register",registration[0].body,ESP_OK,200,"{\"device_id\":\"121212121212\",\"claimed\":true}"},
-        {1,POLL,NULL,ESP_OK,204,NULL},
         {1,TELEMETRY,BODY_1,ESP_OK,200,ACK_1}
     };
     reset(linked,COUNT(linked),1);automatic_cloud=true;
     check(uploader_run(&config),UPLOAD_SUCCESS,200,1,1,1,1);assert(confirmed_cloud && claimed_cloud);
+    energy_poll();
     connect_fallback();
     commands_fallback();
     command_result_retries_without_reexecuting();
     telemetry_fallback();
     telemetry_rejected(ESP_OK,401,NULL,true,UPLOAD_HTTP_FAILED,401);
     telemetry_rejected(ESP_OK,500,NULL,true,UPLOAD_HTTP_FAILED,500);
-    telemetry_rejected(ESP_FAIL,401,NULL,true,UPLOAD_HTTP_FAILED,0);
-    telemetry_rejected(ESP_OK,200,ACK_2,true,UPLOAD_HTTP_FAILED,200);
+    telemetry_rejected(ESP_OK,200,NULL,true,UPLOAD_HTTP_FAILED,0);
+    telemetry_rejected(ESP_OK,200,ACK_2,true,UPLOAD_HTTP_FAILED,0);
     telemetry_rejected(ESP_OK,200,ACK_1,false,UPLOAD_STORAGE_FAILED,200);
-    char oversized[4097];
-    memset(oversized,'x',sizeof(oversized)-1);
-    oversized[sizeof(oversized)-1]='\0';
-    telemetry_rejected(ESP_OK,200,oversized,true,UPLOAD_HTTP_FAILED,0);
+
     ota_failure_preserves_acknowledgements();
     both_attempts_fail();
     puts("uploader tests passed");

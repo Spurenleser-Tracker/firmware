@@ -23,17 +23,12 @@ static bool valid_event(const char *record,size_t size)
 }
 static bool append(upload_batch_t *batch,const char *record,size_t size)
 {
-    cJSON *event=cJSON_ParseWithLength(record,size);
-    if(!event)return false;
-    const cJSON *device=cJSON_GetObjectItemCaseSensitive(event,"device"),*boot=cJSON_GetObjectItemCaseSensitive(event,"boot"),*seq=cJSON_GetObjectItemCaseSensitive(event,"seq");
-    if(!cJSON_IsString(device)||!cJSON_IsString(boot)||!cJSON_IsNumber(seq)){cJSON_Delete(event);return false;}
-    size_t used=strlen(batch->body);
-    while(size && (record[size-1]=='\n' || record[size-1]=='\r'))size--;
-    if(batch->count>=UPLOAD_BATCH || used+size+4>=sizeof(batch->body)){cJSON_Delete(event);return false;}
-    snprintf(batch->ids[batch->count],sizeof(batch->ids[0]),"%s:%s:%.0f",device->valuestring,boot->valuestring,seq->valuedouble);
-    if(batch->count)batch->body[used++]=',';
-    memcpy(batch->body+used,record,size);batch->body[used+size]=0;batch->count++;
-    cJSON_Delete(event);return true;
+    if(!valid_event(record,size) || batch->count>=UPLOAD_BATCH || batch->used+size+1>sizeof(batch->body))return false;
+    memcpy(batch->body+batch->used,record,size);
+    batch->used+=size;
+    batch->body[batch->used++]=0;
+    batch->count++;
+    return true;
 }
 // Outside Live Tracking a stop is sent as its first and last position of each batch: positions that continue the same
 // stay (stay_fixes > 1, see stay_observe) between them stay in the journal but are not uploaded.
@@ -63,7 +58,7 @@ static size_t trimmed(const char *record,size_t size)
     return size;
 }
 static bool room(const upload_batch_t *batch,unsigned records,size_t bytes)
-{ return batch->count+records<=UPLOAD_BATCH && strlen(batch->body)+bytes+4*records+4<sizeof(batch->body); }
+{ return batch->count+records<=UPLOAD_BATCH && batch->used+bytes+records<=sizeof(batch->body); }
 // Returns false when the record was not consumed and the batch is complete.
 static bool consider(batch_reader_t *reader,const char *record,size_t size)
 {
@@ -186,7 +181,7 @@ bool upload_queue_read(const char *server,upload_batch_t *batch)
         else if(nvs_set_str(handle,"server",server)!=ESP_OK || nvs_set_u64(handle,"cursor",0)!=ESP_OK || nvs_commit(handle)!=ESP_OK){nvs_close(handle);return false;}
         nvs_close(handle);snprintf(scope,sizeof(scope),"%s",server);
     }
-    memset(batch,0,sizeof(*batch));strcpy(batch->body,"{\"events\":[");
+    memset(batch,0,sizeof(*batch));
     batch_reader_t *reader=calloc(1,sizeof(*reader));
     if(!reader)return false;
     reader->batch=batch;
@@ -220,8 +215,7 @@ bool upload_queue_read(const char *server,upload_batch_t *batch)
         closedir(dir);
     }
     free(reader);
-    if(!batch->count)return false;
-    strcat(batch->body,"]}");return true;
+    return batch->count>0;
 }
 bool upload_queue_ack(const upload_batch_t *batch)
 {

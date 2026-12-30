@@ -1,0 +1,89 @@
+syntax = "proto2";
+package spur;
+option java_package = "pl.pasha.spurenleser.backend";
+option java_outer_classname = "TelemetryWire";
+
+message Batch {
+  optional string device = 1;
+  optional string boot = 2;
+  optional int64 base_ms = 3;
+  repeated Event events = 4;
+}
+
+message Event {
+  required uint64 seq = 1;
+  required uint64 uptime_ms = 2;
+  optional string boot_override = 3;
+  oneof timestamp {
+    sint64 offset_ms = 4;
+    string utc = 5;
+  }
+  oneof payload {
+    Position position = 6;
+    JournalData other = 7;
+    Battery battery = 8;
+  }
+}
+
+message Position {
+  required sint32 latitude_e6 = 1;
+  required sint32 longitude_e6 = 2;
+  required sint32 speed_milli_kmh = 3;
+  required Sample sample = 4;
+  required sint32 hdop_tenths = 5;
+  required sint32 course = 6;
+  required uint32 stay_fixes = 7;
+  optional bool live = 8;
+}
+
+message Battery {
+  required Sample sample = 1;
+  required bool fix = 2;
+}
+
+message Sample {
+  enum Power { UNKNOWN = 0; BATTERY = 1; EXTERNAL = 2; }
+  enum Mode { UNSPECIFIED = 0; MOVING = 1; STATIONARY = 2; ENERGY_SAVE = 3; }
+  required sint32 battery_mv = 1;
+  required sint32 battery_percent = 2;
+  required uint32 cycle_seconds = 3;
+  required Power power_source = 4;
+  required Mode tracking_mode = 5;
+  required uint32 send_seconds = 6;
+}
+
+message JournalData {
+  required string source = 1;
+  required string type = 2;
+  required bytes data_json = 3;
+}
+
+message Command {
+  required string id = 1;
+  required string text = 2;
+}
+
+message Request {
+  required uint32 version = 1;
+  required string token = 2;
+  optional bool poll = 3;
+  oneof body {
+    bytes batch = 4;
+    Command result = 5;
+  }
+  optional string energy_mode = 6;
+}
+
+message EnergyPlan {
+  required bool guard = 1;
+  optional sint32 home_latitude_e6 = 2;
+  optional sint32 home_longitude_e6 = 3;
+  optional uint32 live_seconds = 4;
+}
+
+message Reply {
+  required uint32 status = 1;
+  optional bytes digest = 2;
+  optional Command command = 3;
+  optional EnergyPlan energy = 4;
+}

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define REPORT_STATE_VERSION 2
+#define REPORT_STATE_VERSION 3
 #define REPORT_QUEUE_CAPACITY 2
 #define REPORT_CHUNK_BYTES 48
 #define REPORT_CHUNK_COUNT ((SETTINGS_REPORT_MAX_BYTES+REPORT_CHUNK_BYTES-1)/REPORT_CHUNK_BYTES)
@@ -30,7 +30,7 @@ typedef struct {
     report_item_t items[REPORT_QUEUE_CAPACITY];
 } report_state_t;
 
-// Version 1 stored settings layout 3; it is upgraded in memory and written back as version 2 on the next store.
+// Version 1 stored settings layout 3. Migrate in memory until the next store.
 typedef struct {
     uint32_t version;
     tracker_config_v3_t config;
@@ -65,7 +65,21 @@ static esp_err_t state_load(nvs_handle_t handle,report_state_t *state)
     esp_err_t error=nvs_get_blob(handle,"state",NULL,&size);
     if(error!=ESP_OK)return error;
     if(size==sizeof(report_state_v1_t)) {error=state_load_v1(handle,state);size=sizeof(*state);}
-    else {size=sizeof(*state);error=nvs_get_blob(handle,"state",state,&size);}
+    else {
+        const size_t old_tail=offsetof(report_state_t,config)+TRACKER_CONFIG_V4_SIZE;
+        const size_t tail=offsetof(report_state_t,reported_revision);
+        const size_t tail_size=sizeof(*state)-tail;
+        if(size!=sizeof(*state) && size!=old_tail+tail_size)return ESP_ERR_INVALID_STATE;
+        error=nvs_get_blob(handle,"state",state,&size);
+        if(error==ESP_OK && size==old_tail+tail_size) {
+            if(state->version!=2 || state->config.version!=4)return ESP_ERR_INVALID_STATE;
+            // Keep the entire report queue, including partial uploads, after expanding config.
+            memmove((uint8_t *)state+tail,(uint8_t *)state+old_tail,tail_size);
+            tracker_config_upgrade_v4(&state->config);
+            state->version=REPORT_STATE_VERSION;
+            size=sizeof(*state);
+        }
+    }
     if(error!=ESP_OK)return error;
     if(size!=sizeof(*state) || state->version!=REPORT_STATE_VERSION || state->count>REPORT_QUEUE_CAPACITY)return ESP_ERR_INVALID_STATE;
     for(unsigned i=0;i<state->count;i++) {

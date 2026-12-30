@@ -216,16 +216,37 @@ int main(void)
     clock_us=1501LL*1000000;runtime_sms("+12025550124","STATUS",reply,sizeof(reply));assert(strstr(reply,"AUTH required"));
     runtime_quiesce();runtime_ble(3,"CHALLENGE",reply,sizeof(reply));assert(strstr(reply,"SLEEPING"));
     uint32_t before=saved.revision;
-    runtime_server("SET EXT_SEND 120 BAT_RECORD 60 BAT_SEND_EVERY 2 LOW_SEND_EVERY 1",reply,sizeof(reply));
+    runtime_server("SET EXT_RECORD 30 EXT_MOVING_RECORD 10 EXT_SEND 120 BAT_RECORD 60 BAT_MOVING_RECORD 90 BAT_SEND_EVERY 2 LOW_RECORD 900 LOW_SEND_EVERY 1 LOW_BATTERY 50",reply,sizeof(reply));
     assert(strstr(reply,"OK settings=1") && strstr(reply,"ext_send=120") && strstr(reply,"bat_record=60 bat_send_every=2"));
+    assert(strstr(reply,"bat_moving_record=90"));
     assert(saved.revision==before+1 && saved.timing.low_send_every==1 && saved.timing.ext_record==30);
     runtime_server("SET EXT_MOVING_RECORD 1",reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==before+1);
     runtime_server("SET LOW_BATTERY 100",reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==before+1);
-    runtime_server("GET TIMING",reply,sizeof(reply));assert(!strcmp(reply,"OK ext_record=30 ext_moving_record=10 ext_send=120 bat_record=60 bat_send_every=2 low_record=900 low_send_every=1 low_battery=50"));
+    runtime_server("GET TIMING",reply,sizeof(reply));assert(!strcmp(reply,"OK ext_record=30 ext_moving_record=10 ext_send=120 bat_record=60 bat_send_every=2 low_record=900 low_send_every=1 low_battery=50 bat_moving_record=90"));
     {
-        // Settings stored by firmware before timing existed (report state 1, config 3) survive the upgrade.
+        // Preserve earlier settings and resume a partially transmitted report after migration.
         typedef struct {uint32_t revision;uint16_t length,next_part;uint8_t total_parts,expedite;char snapshot[SETTINGS_REPORT_MAX_BYTES+1];} item_v1_t;
         typedef struct {uint32_t version;tracker_config_v3_t config;uint32_t reported_revision;uint8_t reported_valid,count;item_v1_t items[2];} state_v1_t;
+        typedef struct {uint32_t version;tracker_config_v3_t config;uint32_t timing[8];uint32_t reported_revision;uint8_t reported_valid,count;item_v1_t items[2];} state_v2_t;
+        static state_v2_t previous;
+        previous.version=2;memcpy(&previous.config,&saved,sizeof(previous.config));
+        previous.config.version=4;previous.config.revision=81;
+        memcpy(previous.timing,&saved.timing,sizeof(previous.timing));
+        previous.reported_revision=80;previous.reported_valid=1;previous.count=1;
+        previous.items[0]=(item_v1_t){.revision=81,.next_part=1,.total_parts=2,
+            .snapshot="OK settings=1 rev=81 bat_record=300 bat_send_every=4"};
+        previous.items[0].length=strlen(previous.items[0].snapshot);
+        memcpy(report_state,&previous,sizeof(previous));report_state_size=sizeof(previous);
+        tracker_config_t migrated;assert(settings_report_config_load(&migrated)==ESP_OK);
+        assert(tracker_config_valid(&migrated) && migrated.revision==82 && migrated.timing.bat_moving_record==60);
+        assert(!memcmp(previous.timing,&migrated.timing,sizeof(previous.timing)));
+        assert(!memcmp(migrated.ble_key,saved.ble_key,32) && !strcmp(migrated.phones[0],saved.phones[0]));
+        assert(settings_report_boot(&migrated,"rev=82 bat_moving_record=60"));
+        unsigned start=report_events;
+        settings_report_poll();
+        assert(report_events==start+2 && strstr(report_records[start],"\"revision\":81") && strstr(report_records[start+1],"\"revision\":82"));
+        assert(strstr(report_records[start],"\"part\":1"));
+        assert(settings_report_config_load(&migrated)==ESP_OK && migrated.revision==82);
         static state_v1_t old;memset(&old,0,sizeof(old));
         old.version=1;memcpy(&old.config,&saved,sizeof(old.config));old.config.version=3;old.config.revision=77;
         old.reported_revision=77;old.reported_valid=1;

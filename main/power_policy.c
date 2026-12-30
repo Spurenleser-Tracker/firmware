@@ -7,7 +7,7 @@ bool power_timing_valid(const power_timing_t *t)
 {
     return t && within(t->ext_record,5,3600) && within(t->ext_moving_record,2,600) && within(t->ext_send,30,86400) &&
         within(t->bat_record,60,86400) && within(t->bat_send_every,1,96) && within(t->low_record,60,86400) &&
-        within(t->low_send_every,1,96) && within(t->low_battery,1,99);
+        within(t->low_send_every,1,96) && within(t->low_battery,1,99) && within(t->bat_moving_record,60,86400);
 }
 void power_set_timing(const power_timing_t *t) {if(power_timing_valid(t))timing=*t;}
 const power_timing_t *power_timing(void) {return &timing;}
@@ -41,14 +41,19 @@ unsigned power_interval(power_source_t source,int percent)
     return source==POWER_SOURCE_BATTERY?battery_interval(percent):timing.low_record;
 }
 bool power_should_sleep(power_source_t source) {return source!=POWER_SOURCE_EXTERNAL;}
-power_cycle_action_t power_cycle_action(power_source_t source,bool commissioning,bool grace_active,uint64_t elapsed_us,int percent)
+power_cycle_action_t power_cycle_action(power_source_t source,bool commissioning,bool grace_active,uint64_t elapsed_us,unsigned interval_seconds)
 {
     if(!commissioning && !grace_active && power_should_sleep(source))return POWER_CYCLE_SLEEP;
-    if(elapsed_us>=(uint64_t)power_interval(source,percent)*1000000)return POWER_CYCLE_MEASURE;
+    if(elapsed_us>=(uint64_t)interval_seconds*1000000)return POWER_CYCLE_MEASURE;
     return POWER_CYCLE_WAIT;
 }
 static bool charged(int percent) {return percent>=(int)timing.low_battery && percent<=100;}
 unsigned battery_interval(int percent) {return charged(percent)?timing.bat_record:timing.low_record;}
+uint32_t battery_upload_elapsed(uint32_t seconds,uint64_t cycle_us)
+{
+    uint64_t total=seconds+cycle_us/1000000;
+    return total>UINT32_MAX?UINT32_MAX:(uint32_t)total;
+}
 uint64_t cycle_sleep_us(unsigned interval_seconds,uint64_t elapsed_us)
 {
     uint64_t period=(uint64_t)interval_seconds*1000000;
@@ -62,7 +67,7 @@ bool power_live_tracking(power_source_t source)
 }
 bool live_upload_due(unsigned recorded,uint64_t elapsed_us)
 {
-    return recorded>=4 || elapsed_us>=30000000;
+    return recorded>=10 || elapsed_us>=30000000;
 }
 
 bool power_motion_enabled(power_source_t source,int percent)
@@ -74,6 +79,7 @@ bool power_motion_enabled(power_source_t source,int percent)
 unsigned power_record_interval(power_source_t source,int percent,bool moving)
 {
     if(power_live_tracking(source))return 1;
+    if(moving && source==POWER_SOURCE_BATTERY && percent>=0 && percent<=100)return timing.bat_moving_record;
     return moving && power_motion_enabled(source,percent)?timing.ext_moving_record:power_interval(source,percent);
 }
 unsigned power_send_interval(power_source_t source,int percent,bool moving)

@@ -11,9 +11,24 @@ bool modem_read_time(time_t *utc);
 bool modem_read_fix(tracker_fix_t *fix);
 void modem_sms_poll(sms_command_fn handler);
 void modem_state(bool *sim, bool *sms, bool *registered);
-typedef struct { unsigned at_timeouts, at_errors; int last_error_code; int signal_rssi; } modem_diagnostics_t;
+typedef struct {
+    unsigned at_timeouts,at_errors,hangup_failures;
+    int last_error_code,signal_rssi;
+    char last_timeout[16];
+    const char *gnss_state;
+#ifdef TRACKER_TCALL
+    const char *agps_result;
+    unsigned agps_attempts;
+#endif
+} modem_diagnostics_t;
 void modem_diagnostics(modem_diagnostics_t *out);
 bool modem_recover(unsigned stage);
+#ifdef TRACKER_TCALL
+bool modem_silent(void);
+bool modem_restart_allowed(void);
+#else
+void modem_gnss_search_finished(bool found);
+#endif
 
 bool modem_store_sms(const char *pdu);
 

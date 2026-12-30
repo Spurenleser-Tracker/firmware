@@ -1,5 +1,11 @@
 #include "cellular.h"
+#include "device_tls.h"
 #include <stdatomic.h>
+#ifdef TRACKER_CMUX
+#include "cmux.h"
+static uint32_t live_revision;
+static unsigned reuse_count;
+#endif
 #include "driver/uart.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -20,6 +26,9 @@ static atomic_bool receiving;
 static esp_err_t transmit(void *handle,void *data,size_t len)
 {
     (void)handle;
+#ifdef TRACKER_CMUX
+    if(cmux_active())return cmux_write(MUX_DATA,data,len)==(int)len?ESP_OK:ESP_FAIL;
+#endif
     return uart_write_bytes(UART_NUM_1,data,len)==(int)len?ESP_OK:ESP_FAIL;
 }
 static void event(void *arg,esp_event_base_t base,int32_t id,void *data)
@@ -40,14 +49,46 @@ static void reader(void *arg)
 {
     (void)arg;uint8_t bytes[1024];
     while(atomic_load(&receiving)) {
-        int size=uart_read_bytes(UART_NUM_1,bytes,sizeof(bytes),pdMS_TO_TICKS(50));
+        int size=
+#ifdef TRACKER_CMUX
+            cmux_active()?cmux_read(MUX_DATA,bytes,sizeof(bytes),50):
+#endif
+            uart_read_bytes(UART_NUM_1,bytes,sizeof(bytes),pdMS_TO_TICKS(50));
         if(size>0)esp_netif_receive(netif,bytes,size,NULL);
     }
     xEventGroupSetBits(events,RX_STOPPED);vTaskDelete(NULL);
 }
+#ifdef TRACKER_CMUX
+unsigned cellular_session_uses(void)
+{
+    return cmux_active() && atomic_load(&receiving)?reuse_count+1:0;
+}
+bool cellular_keep_live(const tracker_config_t *config)
+{
+    return cmux_active() && atomic_load(&receiving) && config->revision==live_revision &&
+        power_live_tracking(POWER_SOURCE_EXTERNAL) && (xEventGroupGetBits(events)&(CONNECTED|CLOSED))==CONNECTED;
+}
+void cellular_check_live(const tracker_config_t *config)
+{
+    if(cmux_active() && !cellular_keep_live(config))cellular_disconnect();
+}
+#endif
 bool cellular_connect(const tracker_config_t *config,bool prefer_lte)
 {
     int64_t started=esp_timer_get_time();
+#ifdef TRACKER_CMUX
+    cellular_check_live(config);
+    if(cellular_keep_live(config)) {
+        if(!modem_session_allowed(config->roaming)) {
+            ESP_LOGW("cellular","CMUX registration lost or roaming disallowed");
+            cellular_disconnect();
+            return false;
+        }
+        ESP_LOGI("cellular","CMUX reusing PPP count=%u",++reuse_count);
+        return true;
+    }
+    live_revision=config->revision;reuse_count=0;
+#endif
     if(!netif) {
         ESP_ERROR_CHECK(esp_netif_init());
         esp_err_t error=esp_event_loop_create_default();if(error!=ESP_OK && error!=ESP_ERR_INVALID_STATE)return false;
@@ -73,6 +114,7 @@ bool cellular_connect(const tracker_config_t *config,bool prefer_lte)
 }
 void cellular_disconnect(void)
 {
+    device_tls_close();
     if(!netif || !atomic_load(&receiving))return;
     int64_t started=esp_timer_get_time();
     esp_netif_action_stop(netif,NULL,0,NULL);

@@ -4,3 +4,15 @@ config TRACKER_USB_POSITION_LOG
     help
         Log UTC, latitude, longitude and HDOP before motion filtering.
         Anyone with access to the console or its logs can see the location.
+
+config TRACKER_TLS_PORT
+    int "Device TLS port on the configured server"
+    range 1 65535
+    default 18443
+
+config TRACKER_SERIAL_LIVE
+    bool "T-Call Live: disconnect PPP before GNSS polling"
+    default n
+    help
+        Skip CMUX negotiation to compare serialized operation with the
+        normal Live mode. Recovery still handles an inherited CMUX session.
